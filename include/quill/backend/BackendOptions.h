@@ -57,14 +57,15 @@ struct BackendOptions
 {
   /**
    * The name assigned to the backend, visible during thread naming queries (e.g.,
-   * pthread_getname_np) or in the debugger.
+   * pthread_getname_np) or in the debugger. A name that is longer than the operating system
+   * keeps is truncated: to 15 bytes on Linux and the BSDs, and to 63 bytes on macOS.
    */
   std::string thread_name = "QuillBackend";
 
   /**
-   * The backend employs "busy-waiting" by spinning around each frontend thread's queue.
-   * If enabled, the backend will yield when there is no remaining work, potentially
-   * reducing the OS scheduler priority for the backend.
+   * With a sleep_duration of 0 the backend does not sleep. If enabled, the backend will yield
+   * when there is no remaining work, potentially reducing the OS scheduler priority for the
+   * backend, instead of waiting for spin_wait_duration.
    * This option is effective only when sleep_duration is set to 0.
    */
   bool enable_yield_when_idle = false;
@@ -73,8 +74,22 @@ struct BackendOptions
    * Specifies the duration the backend sleeps if there is no remaining work to process in the
    * queues. Durations above 24 hours are treated as 24 hours. To sleep until woken, use a long
    * duration and call Backend::notify().
+   *
+   * The default is 500 us, and 10 ms on Android, where each wake-up of an idle device costs
+   * battery. A record logged while the backend sleeps reaches the sinks when it wakes up.
+   *
+   * On Linux each sleep also lasts up to the timer slack of the backend thread, 50 us by default.
+   * The backend thread inherits the timer slack of the thread that calls Backend::start(), which
+   * prctl(PR_SET_TIMERSLACK) can lower beforehand. On Windows a sleep shorter than the timer
+   * tick, about 15.6 ms by default, lasts until the next tick, unless the process raises the timer
+   * resolution with timeBeginPeriod(), which with MinGW still leaves about 11 ms. A sleep_duration
+   * of 0 avoids the sleep.
    */
-  std::chrono::nanoseconds sleep_duration = std::chrono::microseconds{100};
+#if defined(__ANDROID__)
+  std::chrono::nanoseconds sleep_duration = std::chrono::milliseconds{10};
+#else
+  std::chrono::nanoseconds sleep_duration = std::chrono::microseconds{500};
+#endif
 
   /**
    * The backend pops all log messages from the frontend queues and buffers them in a
@@ -88,16 +103,14 @@ struct BackendOptions
 
   /**
    * The backend gives priority to reading messages from the frontend queues of all
-   * the hot threads and temporarily buffers them.
+   * the hot threads and temporarily buffers them as transit events.
    *
-   * If a frontend threads continuously push messages to the queue (e.g., logging in a loop),
-   * no logs can ever be processed.
+   * The backend normally writes one transit event before reading the frontend queues again.
+   * Reaching this soft limit starts batch processing, so a busy frontend does not delay events
+   * that are already buffered. A batch can continue on subsequent polls below the soft limit.
    *
-   * When the soft limit is reached the backend worker thread will try to process a batch of cached
-   * transit events all at once
-   *
-   * The frontend queues are emptied on each iteration, so the actual popped messages
-   * can be much greater than the transit_events_soft_limit.
+   * Each read takes up to a full frontend queue from each thread, so the buffered transit events
+   * can be many more than transit_events_soft_limit.
    *
    * @note This number represents a limit across the messages received from ALL frontend threads.
    *       It does not need to be a power of two. A value of zero is normalized to one.
@@ -108,14 +121,11 @@ struct BackendOptions
    * The backend gives priority to reading messages from the frontend queues and temporarily
    * buffers them.
    *
-   * If a frontend thread continuously push messages to the queue (e.g., logging in a loop),
-   * no logs can ever be processed.
+   * Without a limit, the backend could keep buffering the messages of a thread that keeps
+   * logging, e.g. in a loop, faster than it writes them.
    *
-   * As the backend buffers messages, it can keep buffering indefinitely if the frontend
-   * threads keep pushing.
-   *
-   * This limit is the maximum size of the backend event buffer. When reached, the backend
-   * will stop reading the frontend queues until there is space available in the buffer.
+   * This limit is the maximum size of the backend event buffer of a frontend thread. When reached,
+   * the backend stops reading that thread's queue until there is space available in the buffer.
    *
    * @note This number represents a limit PER frontend thread. It must be a power of two. A value
    *       of zero is normalized to one.
@@ -141,6 +151,15 @@ struct BackendOptions
    * stays ahead of the cutoff (for example after a backward wall-clock correction), the check
    * stops deferring it once one grace period of steady time has elapsed since its first observation.
    *
+   * When a poll finds nothing to write because the records in the queues wait for the grace
+   * period, the backend thread sleeps for the grace period, or for `sleep_duration` if that is
+   * shorter, before it checks the queues again. With a `sleep_duration` of 0 it checks them again
+   * without a pause. A poll that finds older records writes them instead, so a record can wait in
+   * one queue while the backend writes a backlog from another.
+   *
+   * The grace period is not applied while `Backend::stop()` drains the queues, nor to the records
+   * of user clocks that return `TimestampType::EpochNanoseconds`, which keep their own timeline.
+   *
    * The frontend timestamps a record after reserving queue space and encoding its arguments.
    * If the frontend thread is preempted between that clock read and the queue commit, the
    * backend may have already written newer records by the time the delayed record arrives.
@@ -152,7 +171,8 @@ struct BackendOptions
    *
    * If regular output records arrive out of timestamp order, `error_notifier` suggests a larger
    * grace period based on the observed difference. Another message is emitted only when the
-   * suggestion increases. Custom epoch clocks are excluded from the comparison.
+   * suggestion increases. User clocks that return `TimestampType::EpochNanoseconds` are excluded
+   * from the comparison.
    *
    * A grace period of zero disables both the delay and the notification. The notification is
    * also suppressed when `ensure_monotonic_output_timestamps` corrects the output.
@@ -188,6 +208,10 @@ struct BackendOptions
    * backtrace log was captured, even though they are emitted later. Control events such as flush,
    * logger removal, backtrace setup/flush, and MDC changes are also excluded because they are not
    * written as output records.
+   *
+   * The records of loggers whose user clock returns `TimestampType::EpochNanoseconds` are kept in
+   * order among themselves and are not compared with those of the other loggers, so that e.g. a
+   * simulation keeps its own timeline next to loggers that use wall time.
    *
    * This option changes the timestamp displayed in the output for corrected records. It does not
    * affect frontend timestamp capture or the timestamp used to select the next cached event for
@@ -311,7 +335,7 @@ struct BackendOptions
    * non-printable characters from the log file. Any non-printable characters are converted to their
    * equivalent hex value.
    *
-   * The check applies only when at least one argument in a log statement is of type string.
+   * The check runs when the statement has a string, character or custom-formatted argument.
    *
    * You can customize this callback to define your own range of printable characters if needed.
    * The backend calls it once for each of the 256 byte values when it starts and uses the results
@@ -382,6 +406,17 @@ struct BackendOptions
    * Setting this option to `true` enables the check, while setting it to `false` disables it.
    */
   bool check_backend_singleton_instance = true;
+
+  /**
+   * With a sleep_duration of 0 the backend busy-waits. Each time it finds every frontend queue
+   * empty, it executes the CPU pause instruction for this duration before it reads the queues
+   * again. Reading the queues without a pause keeps taking their cache lines from the threads
+   * that log, which then wait for those lines in their next log statements. A record logged during
+   * the wait reaches the sinks up to this duration later, and Backend::notify() and Backend::stop()
+   * take effect after it. 0 reads the queues again at once, and the most is 1 ms.
+   * This option is effective only when sleep_duration is 0 and enable_yield_when_idle is false.
+   */
+  std::chrono::nanoseconds spin_wait_duration = std::chrono::microseconds{10};
 };
 
 QUILL_END_EXPORT

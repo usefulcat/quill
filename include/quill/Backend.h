@@ -42,38 +42,36 @@ public:
    */
   QUILL_ATTRIBUTE_COLD static void start(BackendOptions const& options = BackendOptions{})
   {
-    // Keep deterministic validation outside call_once: TSan's pthread_once interceptor cannot
-    // recover its once state when the callable exits with an exception.
     detail::BackendWorker::validate_options(options);
 
-    std::call_once(detail::BackendManager::instance().get_start_once_flag(),
-                   [options]()
-                   {
-                     // Static-destruction ordering matters here because Backend::stop() runs via
-                     // std::atexit. Any singleton the backend may touch during shutdown must be
-                     // constructed before we register the atexit handler, otherwise it could be
-                     // destroyed first and the backend could dereference freed state while draining
-                     // queues.
-                     //
-                     // BackendManager construction already pins ThreadContextManager,
-                     // SinkManager, and LoggerManager because BackendWorker stores references to
-                     // them as members. SignalHandlerContext and MetricManager are not pinned that
-                     // way, so construct them explicitly before atexit registration.
-                     (void)detail::SignalHandlerContext::instance();
-                     (void)detail::MetricManager::instance();
+    detail::BackendManager::instance().start_once(
+      [options]()
+      {
+        // Static-destruction ordering matters here because Backend::stop() runs via
+        // std::atexit. Any singleton the backend may touch during shutdown must be
+        // constructed before we register the atexit handler, otherwise it could be
+        // destroyed first and the backend could dereference freed state while draining
+        // queues.
+        //
+        // BackendManager construction already pins ThreadContextManager,
+        // SinkManager, and LoggerManager because BackendWorker stores references to
+        // them as members. SignalHandlerContext and MetricManager are not pinned that
+        // way, so construct them explicitly before atexit registration.
+        (void)detail::SignalHandlerContext::instance();
+        (void)detail::MetricManager::instance();
 
-                     // Run the backend worker thread, we wait here until the thread enters the main loop
-                     detail::BackendManager::instance().start_backend_thread(options);
+        // Run the backend worker thread, we wait here until the thread enters the main loop
+        detail::BackendManager::instance().start_backend_thread(options);
 
-                     // Set up an exit handler to call stop when the main application exits.
-                     // always call stop on destruction to log everything. std::atexit seems to be
-                     // working better with dll on windows compared to using ~LogManagerSingleton().
-                     if (!detail::BackendManager::instance().is_atexit_registered())
-                     {
-                       detail::BackendManager::instance().set_atexit_registered();
-                       std::atexit([]() { Backend::stop(); });
-                     }
-                   });
+        // Set up an exit handler to call stop when the main application exits.
+        // always call stop on destruction to log everything. std::atexit seems to be
+        // working better with dll on windows compared to using ~LogManagerSingleton().
+        if (!detail::BackendManager::instance().is_atexit_registered())
+        {
+          detail::BackendManager::instance().set_atexit_registered();
+          std::atexit([]() { Backend::stop(); });
+        }
+      });
   }
 
   /**
@@ -115,8 +113,7 @@ public:
     // application's loggers
     detail::check_frontend_options(detail::FrontendOptionsValues::of<TFrontendOptions>());
 
-    std::call_once(
-      detail::BackendManager::instance().get_start_once_flag(),
+    detail::BackendManager::instance().start_once(
       [backend_options, signal_handler_options]()
       {
         // These flags are only read in the catch block; unused in no-exception builds.
@@ -252,8 +249,10 @@ public:
   static void notify() noexcept { detail::BackendManager::instance().notify_backend_thread(); }
 
   /**
-   * Checks if the backend is currently running.
-   * @return True if the backend is running, false otherwise.
+   * Checks if the backend thread of Backend::start() is running.
+   * @return True from Backend::start() until Backend::stop() is called. Requests of flush_log()
+   * are still processed while it is false: by the final drain of Backend::stop(), and by the polls
+   * of a ManualBackendWorker, for which it is always false.
    */
   QUILL_NODISCARD static bool is_running() noexcept
   {
@@ -315,8 +314,9 @@ public:
    *     required, you must manually set up the signal handler and block signals from reaching the `ManualBackendWorker` thread.
    *     See the `start<FrontendOptions>(BackendOptions, SignalHandlerOptions)` implementation for guidance on how to do this.
    *     Signal-handler logging and flushing are not supported when thread migration is enabled.
-   *   - `cpu_affinity` and `thread_name` are ignored, and `init()` forces `sleep_duration = 0` and
-   *     `enable_yield_when_idle = false`, so polling never sleeps or yields the calling thread.
+   *   - `cpu_affinity` and `thread_name` are ignored, and `init()` forces `sleep_duration = 0`,
+   *     `enable_yield_when_idle = false` and `spin_wait_duration = 0`, so polling never sleeps,
+   *     yields or waits on the calling thread.
    *   - Avoid performing very heavy tasks in your custom thread. Significant delays in calling `poll()`
    *     can lead to the SPSC queues of the frontend threads becoming full. When this happens, the
    *     frontend threads may need to allocate additional memory on the hot path.
@@ -348,8 +348,7 @@ public:
     // for that fallback drain path.
     (void)detail::MetricManager::instance();
 
-    std::call_once(
-      detail::BackendManager::instance().get_start_once_flag(),
+    detail::BackendManager::instance().start_once(
       [&manual_backend_worker]() mutable
       { manual_backend_worker = detail::BackendManager::instance().get_manual_backend_worker(); });
 

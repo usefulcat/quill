@@ -14,7 +14,13 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#if defined(__linux__)
+  #include <csignal>
+  #include <sys/resource.h>
+#endif
 
 using namespace quill;
 
@@ -137,21 +143,25 @@ TEST_CASE("pcap_writer")
   static constexpr char const* microseconds_filename = "pcap_writer_microseconds.pcap";
   static constexpr char const* link_type_filename = "pcap_writer_link_type.pcap";
   static constexpr char const* plain_sink_filename = "pcap_writer_plain_sink.pcap";
+  static constexpr char const* framed_sink_filename = "pcap_writer_framed_sink.pcap";
   static constexpr char const* packets_only_filename = "pcap_writer_packets_only.pcap";
   static constexpr char const* legacy_filename = "pcap_writer_legacy.pcap";
   static constexpr char const* write_only_filename = "pcap_writer_write_only.pcap";
   static constexpr char const* reopened_directory = "pcap_writer_reopened";
   QUILL_MAYBE_UNUSED static constexpr char const* reopened_filename =
     "pcap_writer_reopened/capture.pcap";
+  static constexpr char const* short_write_filename = "pcap_writer_short_write.pcap";
 
   testing::remove_file(legacy_filename);
   testing::remove_file(write_only_filename);
   fs::remove_all(reopened_directory);
+  testing::remove_file(short_write_filename);
 
   testing::remove_file(appended_filename);
   testing::remove_file(microseconds_filename);
   testing::remove_file(link_type_filename);
   testing::remove_file(plain_sink_filename);
+  testing::remove_file(framed_sink_filename);
   testing::remove_file(packets_only_filename);
   testing::remove_file(filename);
   testing::remove_file(rotating_filename);
@@ -250,8 +260,8 @@ TEST_CASE("pcap_writer")
     writer.flush();
 
     // A second writer that is given the name shares the sink of the file, as the other writers
-    // do, and its packets follow in the same capture
-    PcapWriter second_writer{appended_filename};
+    // do, and its packets follow in the same capture. The file can also be given by path
+    PcapWriter second_writer{fs::path{appended_filename}};
     REQUIRE(second_writer.write_packet(second_packet.data(), second_packet.size(), second_timestamp));
 
     writer.close();
@@ -328,6 +338,7 @@ TEST_CASE("pcap_writer")
 
     // A capture that keeps no byte of its packets
     REQUIRE_THROWS_AS(PcapWriter(link_type_filename, FileSinkConfig{}, 147, 0), QuillError);
+    REQUIRE_THROWS_AS(PcapWriter(fs::path{link_type_filename}, RotatingFileSinkConfig{}, 147, 0), QuillError);
   }
 
   {
@@ -336,6 +347,24 @@ TEST_CASE("pcap_writer")
     auto const plain_sink = Frontend::create_or_get_sink<FileSink>(plain_sink_filename, FileSinkConfig{});
     REQUIRE(plain_sink);
     REQUIRE_THROWS_AS(PcapWriter{plain_sink_filename}, QuillError);
+  }
+
+  {
+    // The file has a sink that starts its files with the pcap file header, but writes the size
+    // of each record before it. A reader would take that size for the start of a packet, so the
+    // writer does not share the sink
+    detail::PcapFileHeader file_header;
+    file_header.snaplen = PcapWriter::default_snapshot_length;
+    file_header.network = PcapWriter::link_type_ethernet;
+
+    FileSinkConfig framed_sink_config;
+    framed_sink_config.set_file_header(
+      std::string_view{reinterpret_cast<char const*>(&file_header), sizeof(file_header)});
+    framed_sink_config.set_binary_record_framing(BinaryRecordFraming::Size);
+
+    auto const framed_sink = Frontend::create_or_get_sink<FileSink>(framed_sink_filename, framed_sink_config);
+    REQUIRE(framed_sink);
+    REQUIRE_THROWS_AS(PcapWriter{framed_sink_filename}, QuillError);
   }
 #endif
 
@@ -366,6 +395,45 @@ TEST_CASE("pcap_writer")
 
     REQUIRE_EQ(fs::file_size(reopened_filename), 24u);
     REQUIRE_GE(error_notifications.load(std::memory_order_relaxed), 1u);
+  }
+#endif
+
+#if defined(__linux__)
+  {
+    // Without the write buffer, a write past the file size limit of the process cuts a packet
+    // short. The rest of it is written once the limit is lifted, before the next packet. A
+    // buffered FILE* discarded it, so that the next packet was read as a part of the first
+    FileSinkConfig sink_config;
+    sink_config.set_open_mode('w');
+    sink_config.set_write_buffer_size(0);
+
+    PcapWriter writer{short_write_filename, sink_config};
+    std::string const short_written_packet(1500, 'S');
+
+    rlimit previous_limit{};
+    REQUIRE_EQ(::getrlimit(RLIMIT_FSIZE, &previous_limit), 0);
+
+    // The process is not ended when a write goes past the limit, which then fails with EFBIG
+    auto const previous_handler = std::signal(SIGXFSZ, SIG_IGN);
+
+    rlimit limit = previous_limit;
+    limit.rlim_cur = 1024;
+    REQUIRE_EQ(::setrlimit(RLIMIT_FSIZE, &limit), 0);
+
+    REQUIRE(writer.write_packet(short_written_packet.data(), short_written_packet.size(), first_timestamp));
+    writer.flush();
+
+    REQUIRE_EQ(::setrlimit(RLIMIT_FSIZE, &previous_limit), 0);
+    std::signal(SIGXFSZ, previous_handler);
+
+    REQUIRE(writer.write_packet(first_packet.data(), first_packet.size(), second_timestamp));
+    writer.close();
+
+    PcapFile const short_write_pcap_file = read_pcap_file(short_write_filename);
+    REQUIRE(short_write_pcap_file.valid);
+    REQUIRE_EQ(short_write_pcap_file.packets.size(), 2);
+    REQUIRE(short_write_pcap_file.packets[0].bytes == short_written_packet);
+    REQUIRE(short_write_pcap_file.packets[1].bytes == first_packet);
   }
 #endif
 
@@ -441,8 +509,10 @@ TEST_CASE("pcap_writer")
   testing::remove_file(microseconds_filename);
   testing::remove_file(link_type_filename);
   testing::remove_file(plain_sink_filename);
+  testing::remove_file(framed_sink_filename);
   testing::remove_file(packets_only_filename);
   testing::remove_file(legacy_filename);
   testing::remove_file(write_only_filename);
   fs::remove_all(reopened_directory);
+  testing::remove_file(short_write_filename);
 }

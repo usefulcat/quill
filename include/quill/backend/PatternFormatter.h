@@ -23,6 +23,7 @@
   #include <chrono>
   #include <cstddef>
   #include <cstdint>
+  #include <cstring>
   #include <string>
   #include <string_view>
   #include <utility>
@@ -69,7 +70,7 @@ public:
    *
    * @throws QuillError if the format string in options is invalid
    */
-  explicit PatternFormatter(PatternFormatterOptions options)
+  QUILL_ATTRIBUTE_COLD QUILL_NOINLINE explicit PatternFormatter(PatternFormatterOptions options)
     : _options(std::move(options)),
       _timestamp_formatter(_options.timestamp_pattern, _options.timestamp_timezone)
   {
@@ -217,8 +218,8 @@ protected:
     {
       // Remove any relative paths (e.g., relative paths can appear when using a mounted volume under docker)
 
-      size_t const forward_slash_pos = result.rfind("../");
-      size_t const backslash_pos = result.rfind("..\\");
+      size_t const forward_slash_pos = _find_last(result, "../");
+      size_t const backslash_pos = _find_last(result, "..\\");
       size_t relative_path_pos{forward_slash_pos};
 
       bool const use_backslash_pos = (backslash_pos != std::string_view::npos) &&
@@ -238,7 +239,7 @@ protected:
     if (!strip_prefix.empty())
     {
       // Find the last occurrence of the prefix in the path
-      size_t prefix_pos = result.rfind(strip_prefix);
+      size_t prefix_pos = _find_last(result, strip_prefix);
 
       if (prefix_pos != std::string_view::npos)
       {
@@ -262,6 +263,23 @@ protected:
   }
 
 private:
+  /**
+   * @return the position of the last occurrence of `token` in `text`, or npos. Like rfind(), but
+   * the forward search skips to each occurrence of the first character of `token`, while rfind()
+   * compares the whole token at every position of a source path
+   */
+  QUILL_NODISCARD static size_t _find_last(std::string_view text, std::string_view token) noexcept
+  {
+    size_t last_pos{std::string_view::npos};
+
+    for (size_t pos = text.find(token); pos != std::string_view::npos; pos = text.find(token, pos + 1))
+    {
+      last_pos = pos;
+    }
+
+    return last_pos;
+  }
+
   /** A pre-parsed attribute and the literal text immediately preceding it. */
   struct FormatPart
   {
@@ -270,6 +288,9 @@ private:
     Attribute attribute{Attribute::ATTR_NR_ITEMS};
     fmtquill::format_specs specs;
     bool has_format_specs{false};
+
+    /** The specs only pad the value to a width, which _format() does itself for ASCII values */
+    bool is_padding_only{false};
   };
 
   /** Attribute names, at the same index as the Attribute enum **/
@@ -297,7 +318,7 @@ private:
    * e.g. "%(time) [%(thread_id)] %(log_level:<12) - " becomes
    *   {"", Time}, {" [", ThreadId}, {"] ", LogLevel, "<12"} and the trailing literal " - "
    */
-  void _set_pattern()
+  QUILL_ATTRIBUTE_COLD QUILL_NOINLINE void _set_pattern()
   {
     std::string pattern = _options.format_pattern;
 
@@ -367,6 +388,7 @@ private:
       {
         part.specs = _parse_format_specs(attr.substr(colon_pos + 1u));
         part.has_format_specs = true;
+        part.is_padding_only = _is_padding_only(part.specs);
       }
 
       _format_parts.push_back(part);
@@ -378,7 +400,7 @@ private:
   }
 
   /***/
-  QUILL_NODISCARD static fmtquill::format_specs _parse_format_specs(std::string_view spec)
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD QUILL_NOINLINE static fmtquill::format_specs _parse_format_specs(std::string_view spec)
   {
     fmtquill::detail::dynamic_format_specs<char> specs;
 
@@ -414,6 +436,102 @@ private:
 #endif
 
     return specs;
+  }
+
+  /**
+   * @return true if `specs` only set a width, with an optional single-byte fill and an alignment.
+   * fmt pads a string by its display width, which it measures by decoding every code point. The
+   * display width of ASCII text is its length, so _format() pads ASCII values itself.
+   */
+  QUILL_NODISCARD static bool _is_padding_only(fmtquill::format_specs const& specs) noexcept
+  {
+    return (specs.width > 0) && (specs.precision < 0) &&
+      (specs.dynamic_width() == fmtquill::arg_id_kind::none) &&
+      (specs.dynamic_precision() == fmtquill::arg_id_kind::none) &&
+      ((specs.type() == fmtquill::presentation_type::none) ||
+       (specs.type() == fmtquill::presentation_type::string)) &&
+      (specs.sign() == fmtquill::sign::none) && !specs.alt() && !specs.localized() &&
+      (specs.fill_size() == 1) && (specs.align() != fmtquill::align::numeric);
+  }
+
+  /** @return true if every byte of `text` is ASCII */
+  QUILL_NODISCARD static bool _is_ascii(std::string_view text) noexcept
+  {
+    uint64_t bits{0};
+    size_t pos{0};
+
+    for (; (pos + sizeof(uint64_t)) <= text.size(); pos += sizeof(uint64_t))
+    {
+      uint64_t block;
+      std::memcpy(&block, text.data() + pos, sizeof(block));
+      bits |= block;
+    }
+
+    for (; pos < text.size(); ++pos)
+    {
+      bits |= static_cast<unsigned char>(text[pos]);
+    }
+
+    return (bits & 0x8080808080808080ull) == 0;
+  }
+
+  /**
+   * Writes `value` formatted with `specs`. fmt truncates a string to the precision by its display
+   * width, which it measures by decoding every code point. ASCII text is one column per byte, so an
+   * ASCII value is truncated here and fmt only pads it. Out of line, like the fmt call it replaces,
+   * so that the common path of _format() is unchanged.
+   */
+  QUILL_NOINLINE static void _write_formatted(fmtquill::appender out, std::string_view value,
+                                              fmtquill::format_specs const& specs)
+  {
+    if ((specs.precision >= 0) && (specs.type() != fmtquill::presentation_type::debug))
+    {
+      std::string_view const truncated_value = value.substr(0, static_cast<size_t>(specs.precision));
+
+      if (_is_ascii(truncated_value))
+      {
+        (void)fmtquill::detail::write_bytes<char>(
+          out, fmtquill::string_view{truncated_value.data(), truncated_value.size()}, specs);
+        return;
+      }
+    }
+
+    (void)fmtquill::detail::write<char>(out, fmtquill::string_view{value.data(), value.size()}, specs);
+  }
+
+  /** Appends an ASCII `value` padded as fmt pads a string: aligned left unless specified */
+  void _append_padded(std::string_view value, fmtquill::format_specs const& specs)
+  {
+    auto const width = static_cast<size_t>(specs.width);
+    size_t const padding = (width > value.size()) ? (width - value.size()) : 0;
+    size_t const left_padding = (specs.align() == fmtquill::align::right) ? padding
+      : (specs.align() == fmtquill::align::center)                        ? padding / 2
+                                                                          : 0;
+
+    size_t const offset = _formatted_log_message_buffer.size();
+    _formatted_log_message_buffer.try_resize(offset + value.size() + padding);
+
+    char* const dest = _formatted_log_message_buffer.data() + offset;
+    size_t const right_padding = padding - left_padding;
+
+    if ((left_padding != 0) && (right_padding != 0))
+    {
+      // Centred: one fill across the field costs less than two, and the copy overwrites the middle
+      std::memset(dest, specs.fill_unit<char>(), value.size() + padding);
+    }
+    else if (left_padding != 0)
+    {
+      std::memset(dest, specs.fill_unit<char>(), left_padding);
+    }
+    else if (right_padding != 0)
+    {
+      std::memset(dest + value.size(), specs.fill_unit<char>(), right_padding);
+    }
+
+    if (!value.empty())
+    {
+      std::memcpy(dest + left_padding, value.data(), value.size());
+    }
   }
 
   /***/
@@ -572,10 +690,13 @@ private:
         // All pattern attributes are string views, so the common case needs no fmt dispatch.
         detail::append_to_buffer(_formatted_log_message_buffer, value);
       }
+      else if (part.is_padding_only && _is_ascii(value))
+      {
+        _append_padded(value, part.specs);
+      }
       else
       {
-        (void)fmtquill::detail::write<char>(out, fmtquill::string_view{value.data(), value.size()},
-                                            part.specs);
+        _write_formatted(out, value, part.specs);
       }
     }
 

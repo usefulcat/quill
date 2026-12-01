@@ -39,15 +39,36 @@ namespace detail
 class TransitEventBuffer;
 class BackendWorker;
 class BackendMdcState;
+class ThreadContext;
+struct FrontendOptionsValues;
 
 #if defined(__GNUC__) || defined(__clang__) || defined(__MINGW32__)
   #pragma GCC diagnostic push
   #pragma GCC diagnostic ignored "-Wredundant-decls"
 #endif
 
-/** We forward declare these to avoid including ThreadUtilities.h **/
+/**
+ * Frontend functions defined in quill/backend/ThreadUtilities.h and FrontendDefinitions.h, so that
+ * they and the system headers they need are compiled with the backend instead of in every file
+ * that logs
+ */
 QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern std::string get_thread_name();
 QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern uint32_t get_thread_id() noexcept;
+
+/**
+ * Non-template implementation that owns the thread local context. This ensures that when building
+ * with shared libraries, the thread-local context is shared across all shared libraries
+ */
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern ThreadContext* get_scoped_thread_context_impl(
+  FrontendOptionsValues const& frontend_options);
+
+/**
+ * The flags of LoggerBase, defined once with get_scoped_thread_context_impl(). With MinGW,
+ * QUILL_EXPORT is only visibility("default"), which DLLs ignore, so an inline function's static
+ * would be a copy per module; this gives one copy, as MSVC's dllexport/dllimport already did.
+ */
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern bool& backend_thread_flag() noexcept;
+QUILL_NODISCARD QUILL_EXPORT QUILL_ATTRIBUTE_USED extern std::atomic<bool>& backend_running_flag() noexcept;
 
 #if defined(__GNUC__) || defined(__clang__) || defined(__MINGW32__)
   #pragma GCC diagnostic pop
@@ -257,6 +278,7 @@ private:
   std::shared_ptr<TransitEventBuffer> _transit_event_buffer; /**< backend thread buffer. this could be unique_ptr but it is shared_ptr because of the forward declaration */
   std::shared_ptr<BackendMdcState> _backend_mdc_state; /**< backend-owned MDC state. shared_ptr keeps the forward declaration lightweight */
   uint64_t _timestamp_ordering_grace_deadline{0}; /**< backend-owned deadline for the current queue head */
+  size_t _logger_removal_target{0}; /**< backend-owned, see BackendWorker::_start_logger_removal() */
   QueueType _queue_type;
   bool _last_event_larger_than_queue{false}; /**< frontend only, see drop_event_if_larger_than_queue() */
   std::atomic<bool> _valid{true}; /**< is this context valid, set by the frontend, read by the backend thread */
@@ -346,6 +368,12 @@ public:
     // individual ThreadContext validity flags (which use acquire ordering) and drain
     // their queues. If we miss an update we will recheck on the next iteration
     return _invalid_thread_context_count.load(std::memory_order_relaxed) != 0;
+  }
+
+  /** @return whether a thread context was added, without clearing the flag */
+  QUILL_NODISCARD bool has_new_thread_context() const noexcept
+  {
+    return _new_thread_context_flag.load(std::memory_order_relaxed);
   }
 
   /***/
@@ -472,78 +500,6 @@ inline void check_frontend_options(FrontendOptionsValues const& frontend_options
       QuillError{"FrontendOptions differ from the ones used by the rest of the application. "
                  "Use one FrontendOptions specialization throughout the application."});
   }
-}
-
-class ScopedThreadContext
-{
-public:
-  /***/
-  explicit ScopedThreadContext(FrontendOptionsValues const& frontend_options)
-    : _thread_context(_create_thread_context(frontend_options))
-  {
-    // One thread context per thread: get_scoped_thread_context_impl() owns the only thread_local.
-    ThreadContextManager::instance().register_thread_context(_thread_context);
-  }
-
-  /***/
-  ScopedThreadContext(ScopedThreadContext const&) = delete;
-  ScopedThreadContext& operator=(ScopedThreadContext const&) = delete;
-
-  /***/
-  ~ScopedThreadContext() noexcept
-  {
-    // This destructor will get called when the thread that created this wrapper stops
-    // we will only invalidate the thread context
-    // The backend thread will empty an invalidated ThreadContext and then remove it from
-    // the ThreadContextManager
-    // There is only exception for the thread who owns the ThreadContextManager the
-    // main thread. The thread context of the main thread can get deleted before getting invalidated
-    // Count retirement before publishing invalidity: the backend may remove it immediately.
-    ThreadContextManager::instance().add_invalid_thread_context();
-    _thread_context->mark_invalid();
-  }
-
-  /***/
-  QUILL_NODISCARD QUILL_ATTRIBUTE_HOT ThreadContext* get_thread_context() const noexcept
-  {
-    QUILL_ASSERT(_thread_context,
-                 "_thread_context cannot be null in ScopedThreadContext::get_thread_context()");
-    return _thread_context.get();
-  }
-
-private:
-  /** @throws QuillError if `frontend_options` differ from the ones the application already uses */
-  static std::shared_ptr<ThreadContext> _create_thread_context(FrontendOptionsValues const& frontend_options)
-  {
-    check_frontend_options(frontend_options);
-
-    return std::make_shared<ThreadContext>(
-      frontend_options.queue_type, frontend_options.initial_queue_capacity,
-      frontend_options.unbounded_queue_max_capacity, frontend_options.huge_pages_policy);
-  }
-
-private:
-  /**<
-   * This could be unique_ptr but the thread context of main thread that owns
-   * ThreadContextManager can be destructed last even after the logger singleton destruction
-   * so we use shared_ptr */
-  std::shared_ptr<ThreadContext> _thread_context;
-};
-
-/**
- * Non-template implementation that owns the thread local context. This ensures that when building
- * with shared libraries, the thread-local context is shared across all shared libraries
- */
-QUILL_NODISCARD QUILL_EXPORT
-#ifndef QUILL_MODULE
-  inline
-#endif
-  ThreadContext*
-  get_scoped_thread_context_impl(FrontendOptionsValues const& frontend_options)
-{
-  thread_local ScopedThreadContext scoped_thread_context{frontend_options};
-
-  return scoped_thread_context.get_thread_context();
 }
 
 /***/

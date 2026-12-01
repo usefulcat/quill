@@ -8,6 +8,7 @@
 
 #include "quill/Frontend.h"
 #include "quill/core/Attributes.h"
+#include "quill/core/Filesystem.h"
 #include "quill/core/QuillError.h"
 #include "quill/sinks/FileSink.h"
 #include "quill/sinks/RotatingFileSink.h"
@@ -20,6 +21,7 @@
   #include <cstring>
   #include <memory>
   #include <string>
+  #include <type_traits>
   #include <utility>
 #endif
 
@@ -89,10 +91,7 @@ public:
                      FilenameAppendOption filename_append = FilenameAppendOption::None,
                      clock_source_t clock = ClockSource::tsc())
   {
-    FileSinkConfig sink_config;
-    sink_config.set_open_mode(open_mode);
-    sink_config.set_filename_append_option(filename_append);
-
+    FileSinkConfig sink_config{_make_file_sink_config(open_mode, filename_append)};
     _create_file_logger<FileSink>(filename, sink_config, true, clock);
   }
 
@@ -125,6 +124,36 @@ public:
   }
 
   /**
+   * The three constructors above for a file that is given by path. Use them for a path that a
+   * std::string cannot spell: on Windows a std::string name is decoded with the active code
+   * page, while a path built from a wide string keeps every character.
+   */
+  template <typename TPath, std::enable_if_t<std::is_same_v<TPath, fs::path>, int> = 0>
+  explicit CsvWriter(TPath const& filename, char open_mode = 'a',
+                     FilenameAppendOption filename_append = FilenameAppendOption::None,
+                     clock_source_t clock = ClockSource::tsc())
+  {
+    FileSinkConfig sink_config{_make_file_sink_config(open_mode, filename_append)};
+    _create_file_logger<FileSink>(filename, sink_config, true, clock);
+  }
+
+  /***/
+  template <typename TPath, std::enable_if_t<std::is_same_v<TPath, fs::path>, int> = 0>
+  CsvWriter(TPath const& filename, FileSinkConfig sink_config, bool should_write_header = true,
+            clock_source_t clock = ClockSource::tsc())
+  {
+    _create_file_logger<FileSink>(filename, sink_config, should_write_header, clock);
+  }
+
+  /***/
+  template <typename TPath, std::enable_if_t<std::is_same_v<TPath, fs::path>, int> = 0>
+  CsvWriter(TPath const& filename, RotatingFileSinkConfig sink_config,
+            bool should_write_header = true, clock_source_t clock = ClockSource::tsc())
+  {
+    _create_file_logger<RotatingFileSink>(filename, sink_config, should_write_header, clock);
+  }
+
+  /**
    * Constructs a CsvWriter object that writes to a specified sink.
    *
    * @param unique_name A unique name for this CsvWriter instance.
@@ -141,7 +170,7 @@ public:
 
     if (should_write_header)
     {
-      write_header();
+      _write_header_or_remove_logger();
     }
   }
 
@@ -161,7 +190,7 @@ public:
 
     if (should_write_header)
     {
-      write_header();
+      _write_header_or_remove_logger();
     }
   }
 
@@ -210,12 +239,12 @@ public:
                      &bytes_written, nullptr) ||
         (bytes_written != std::strlen(TCsvSchema::header)))
     {
-      QUILL_THROW(QuillError{"CsvWriter failed to write header"});
+      QUILL_THROW_OR_RETURN(QuillError{"CsvWriter failed to write header"});
     }
 
     if (!::WriteFile(file, "\n", 1, &bytes_written, nullptr) || (bytes_written != 1))
     {
-      QUILL_THROW(QuillError{"CsvWriter failed to write newline"});
+      QUILL_THROW_OR_RETURN(QuillError{"CsvWriter failed to write newline"});
     }
 #else
     StreamSink::safe_fwrite(TCsvSchema::header, sizeof(char), std::strlen(TCsvSchema::header), file);
@@ -238,8 +267,9 @@ public:
   }
 
   /**
-   * @brief Flushes the log to ensure all data is written to the file.
-   * This method will block the caller thread until the file is flushed, ensuring that all data are flushed to the file
+   * @brief Blocks the calling thread until the rows it has written so far are flushed to the file.
+   * @note Without a running backend it returns at once, and the rows stay queued until a backend
+   * runs.
    */
   void flush()
   {
@@ -248,12 +278,21 @@ public:
   }
 
 private:
+  /** The configuration of the file sink of a writer that is given an open mode instead of one */
+  QUILL_NODISCARD static FileSinkConfig _make_file_sink_config(char open_mode, FilenameAppendOption filename_append)
+  {
+    FileSinkConfig sink_config;
+    sink_config.set_open_mode(open_mode);
+    sink_config.set_filename_append_option(filename_append);
+    return sink_config;
+  }
+
   /**
    * Creates the logger of a writer that is given a file name. The file sink writes the header
    * when it creates a file, so that it is also the first line of each file after a rotation.
    */
-  template <typename TFileSink, typename TFileSinkConfig>
-  void _create_file_logger(std::string const& filename, TFileSinkConfig& sink_config,
+  template <typename TFileSink, typename TFilename, typename TFileSinkConfig>
+  void _create_file_logger(TFilename const& filename, TFileSinkConfig& sink_config,
                            bool should_write_header, clock_source_t clock)
   {
     if (should_write_header)
@@ -272,12 +311,29 @@ private:
       QUILL_THROW(QuillError{
         "The file sink of a CsvWriter that writes the header must be created by that writer, "
         "before the writers that share the file with should_write_header=false: " +
-        filename});
+        detail::file_sink_name_string(filename)});
     }
 
     _logger = frontend_t::create_or_get_logger(
-      _make_logger_name(filename), std::move(sink),
+      _make_logger_name(detail::file_sink_name_string(filename)), std::move(sink),
       PatternFormatterOptions{"%(message)", "", Timezone::GmtTime}, clock);
+  }
+
+  /**
+   * Logs the header of a writer that is given a sink. The destructor does not run for a
+   * constructor that throws, e.g. for a header that is larger than a bounded queue, so the
+   * logger is removed here
+   */
+  void _write_header_or_remove_logger()
+  {
+    QUILL_TRY { write_header(); }
+#if !defined(QUILL_NO_EXCEPTIONS)
+    QUILL_CATCH_ALL()
+    {
+      frontend_t::remove_logger(_logger);
+      throw;
+    }
+#endif
   }
 
   void _throw_if_closed(char const* api_name) const
@@ -299,11 +355,11 @@ private:
     // Every CsvWriter specialization, in every shared library of the application, draws its id
     // from one counter, so writers with different schemas on the same file get different logger
     // names and closing one cannot remove the logger of another.
+    // The prefix is a literal: a static std::string member of a class template is not yet
+    // initialised when a writer at namespace scope is constructed.
     uint64_t const logger_id = detail::LoggerManager::instance().next_unique_logger_id();
-    return _logger_name_prefix + base_name + "_" + std::to_string(logger_id);
+    return "__csv__" + base_name + "_" + std::to_string(logger_id);
   }
-
-  static inline std::string _logger_name_prefix{"__csv__"};
 
   LoggerImpl<TFrontendOptions>* _logger{nullptr};
 };

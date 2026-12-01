@@ -34,7 +34,7 @@ TEST_CASE("windows_filename_gmt_timestamp_has_utc_offset_and_zone")
 
 TEST_CASE("windows_unsupported_filename_timestamp_directive_throws")
 {
-#if defined(_MSC_VER) && !defined(QUILL_NO_EXCEPTIONS)
+#if defined(_WIN32) && !defined(QUILL_NO_EXCEPTIONS)
   REQUIRE_THROWS_AS((void)quill::detail::format_datetime_string(1'750'000'000'000'000'000ull,
                                                                 Timezone::GmtTime, "%-H"),
                     QuillError);
@@ -101,6 +101,19 @@ TEST_CASE("append_custom_date_to_filename")
                   .string()
                   .data(),
                 expected_fname.string().data());
+}
+
+/***/
+TEST_CASE("append_custom_date_without_a_pattern_keeps_the_configuration")
+{
+#if !defined(QUILL_NO_EXCEPTIONS)
+  FileSinkConfig cfg;
+  cfg.set_filename_append_option(FilenameAppendOption::StartDate);
+
+  REQUIRE_THROWS_AS(cfg.set_filename_append_option(FilenameAppendOption::StartCustomTimestampFormat), QuillError);
+  REQUIRE_EQ(cfg.filename_append_option(), FilenameAppendOption::StartDate);
+  REQUIRE_EQ(cfg.append_filename_format_pattern(), "_%Y%m%d");
+#endif
 }
 
 /***/

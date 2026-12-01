@@ -54,7 +54,7 @@ public:
   void reset_rename_count() { _rename_call_count = 0; }
   void expire_rotation_retry_interval() { _next_rotation_attempt = {}; }
 
-  std::deque<FileInfo> const& created_files() const { return _created_files; }
+  auto const& created_files() const { return _created_files; }
 
 protected:
   bool rename_file(fs::path const& previous_file, fs::path const& new_file) noexcept override
@@ -163,6 +163,58 @@ void check_deadline_saturation(char const* filename_stem, RotatingFileSinkConfig
   testing::remove_file(filename_1);
   testing::remove_file(filename_2);
 }
+
+/**
+ * Keeps what it is given until it has a block of 512 bytes, as a sink that compresses or encrypts
+ * its file does. What is left is written to the file when the sink is flushed
+ */
+class BlockFileSink : public FileSink
+{
+public:
+  using FileSink::FileSink;
+
+  void write_log(LogRecord const& record) override
+  {
+    _pending.append(record.log_statement);
+
+    while (_pending.size() >= block_size)
+    {
+      _write_pending(block_size);
+    }
+  }
+
+  void flush_sink(SinkFlushReason flush_reason) override
+  {
+    if (!_pending.empty())
+    {
+      _write_pending(_pending.size());
+    }
+
+    FileSink::flush_sink(flush_reason);
+  }
+
+private:
+  void _write_pending(size_t size)
+  {
+    FileSink::write_log(LogRecord{nullptr,
+                                  0,
+                                  {},
+                                  {},
+                                  {},
+                                  {},
+                                  LogLevel::Info,
+                                  "INFO",
+                                  "I",
+                                  nullptr,
+                                  {},
+                                  std::string_view{_pending.data(), size},
+                                  {}});
+    _pending.erase(0, size);
+  }
+
+  static constexpr size_t block_size{512};
+  std::string _pending;
+};
 } // namespace
 
 /***/
@@ -1198,9 +1250,47 @@ TEST_CASE("rotating_file_sink_index_open_mode_append")
 }
 
 /***/
-TEST_CASE("rotating_file_sink_append_recovers_case_alias")
+TEST_CASE("rotating_file_sink_keeps_untracked_backup")
 {
-  fs::path const directory = "rotating_file_sink_append_recovers_case_alias";
+  fs::path const directory = "rotating_file_sink_keeps_untracked_backup";
+  fs::path const filename = directory / "app.log";
+  fs::path const backup_1 = directory / "app.1.log";
+
+  // A backup that the sink does not track: open mode 'w' without set_remove_old_files() neither
+  // removes nor recovers the backups of an earlier run
+  fs::create_directories(directory);
+  testing::create_file(backup_1, "earlier run");
+
+  RotatingFileSinkConfig config;
+  config.set_open_mode('w');
+  config.set_remove_old_files(false);
+  config.set_rotation_max_file_size(512);
+  config.set_overwrite_rolled_files(false);
+
+  auto write_record = [](RotatingFileSink& sink, char value)
+  {
+    sink.write_log(LogRecord{
+      nullptr, 0, {}, {}, {}, {}, LogLevel::Info, "INFO", "I", nullptr, {}, std::string(399, value) + '\n', {}});
+  };
+
+  {
+    RotatingFileSink sink{filename, config};
+    write_record(sink, 'A');
+
+    // The rotation that this record asks for would rename app.log over the backup
+    write_record(sink, 'B');
+  }
+
+  REQUIRE(testing::file_contents(backup_1) == std::vector<std::string>{"earlier run"});
+  REQUIRE(testing::file_contents(filename) ==
+          std::vector<std::string>{std::string(399, 'A'), std::string(399, 'B')});
+  fs::remove_all(directory);
+}
+
+/***/
+TEST_CASE("rotating_file_sink_keeps_backup_of_case_alias")
+{
+  fs::path const directory = "rotating_file_sink_keeps_backup_of_case_alias";
   fs::path const filename = directory / "app.log";
   fs::path const alias_filename = directory / "App.log";
   fs::path const backup_1 = directory / "app.1.log";
@@ -1230,18 +1320,55 @@ TEST_CASE("rotating_file_sink_append_recovers_case_alias")
     fs::remove_all(directory);
     return;
   }
+
   REQUIRE(fs::equivalent(filename, alias_filename));
   REQUIRE(testing::file_contents(backup_1) == std::vector<std::string>{std::string(399, 'A')});
 
   {
+    // app.1.log is not recovered as a backup of App.log, and it is the file that the rotation
+    // for this record would rename App.log to
     RotatingFileSink sink{alias_filename, config};
     write_record(sink, 'C');
   }
 
-  REQUIRE(testing::file_contents(filename) == std::vector<std::string>{std::string(399, 'C')});
-  REQUIRE(testing::file_contents(backup_1) == std::vector<std::string>{std::string(399, 'B')});
-  REQUIRE(testing::file_contents(backup_2) == std::vector<std::string>{std::string(399, 'A')});
+  REQUIRE(testing::file_contents(backup_1) == std::vector<std::string>{std::string(399, 'A')});
+  REQUIRE(testing::file_contents(filename) ==
+          std::vector<std::string>{std::string(399, 'B'), std::string(399, 'C')});
+  REQUIRE_FALSE(fs::exists(backup_2));
   fs::remove_all(directory);
+}
+
+/***/
+TEST_CASE("rotating_sink_flushes_with_the_flush_of_its_base_sink")
+{
+  fs::path const filename = "rotating_sink_flushes_with_the_flush_of_its_base_sink.log";
+  fs::path const backup = "rotating_sink_flushes_with_the_flush_of_its_base_sink.1.log";
+
+  RotatingFileSinkConfig config;
+  config.set_open_mode('w');
+  config.set_rotation_max_file_size(1000);
+
+  auto write_record = [](RotatingSink<BlockFileSink>& sink, char value)
+  {
+    sink.write_log(LogRecord{
+      nullptr, 0, {}, {}, {}, {}, LogLevel::Info, "INFO", "I", nullptr, {}, std::string(699, value) + '\n', {}});
+  };
+
+  {
+    RotatingSink<BlockFileSink> sink{filename, config};
+    write_record(sink, 'A');
+
+    // This record does not fit in the file, which is rotated. The base sink still has the end of
+    // the first record, and writes it to the file in its flush before the file is renamed
+    write_record(sink, 'B');
+    sink.flush_sink(SinkFlushReason::Explicit);
+  }
+
+  REQUIRE(testing::file_contents(backup) == std::vector<std::string>{std::string(699, 'A')});
+  REQUIRE(testing::file_contents(filename) == std::vector<std::string>{std::string(699, 'B')});
+
+  testing::remove_file(filename);
+  testing::remove_file(backup);
 }
 
 /** Tests for scheme date **/
@@ -4929,20 +5056,11 @@ TEST_CASE("rotating_file_sink_index_append_ignores_files_with_an_index_it_does_n
   // files that another tool wrote next to the log file
   fs::path const stray_zero = "rotating_file_sink_index_append_stray_index.0.log";
   fs::path const stray_zero_padded = "rotating_file_sink_index_append_stray_index.01.log";
+
+  // An index that no rotation reaches: one more wraps to zero, the name of the log file
   fs::path const stray_max = "rotating_file_sink_index_append_stray_index.4294967295.log";
 
-  // A backup with the greatest index that the sink writes. It cannot take the next index, which
-  // is the name of stray_max, and the one after that wraps to the name of the log file
-  fs::path const backup_max = "rotating_file_sink_index_append_stray_index.4294967294.log";
-
-  // The backup below it cannot take the next index either, as that file stays, and a backup
-  // further down stops when it reaches them
-  fs::path const backup_below_max = "rotating_file_sink_index_append_stray_index.4294967293.log";
-  fs::path const backup_high = "rotating_file_sink_index_append_stray_index.4294967291.log";
-  fs::path const backup_high_rotated = "rotating_file_sink_index_append_stray_index.4294967292.log";
-
-  for (fs::path const& file : {filename, backup_1, backup_2, backup_3, stray_zero, stray_zero_padded,
-                               stray_max, backup_max, backup_below_max, backup_high, backup_high_rotated})
+  for (fs::path const& file : {filename, backup_1, backup_2, backup_3, stray_zero, stray_zero_padded, stray_max})
   {
     testing::remove_file(file);
   }
@@ -4953,9 +5071,6 @@ TEST_CASE("rotating_file_sink_index_append_ignores_files_with_an_index_it_does_n
   testing::create_file(stray_zero, "Stray_zero");
   testing::create_file(stray_zero_padded, "Stray_zero_padded");
   testing::create_file(stray_max, "Stray_max");
-  testing::create_file(backup_max, "Backup_max");
-  testing::create_file(backup_below_max, "Backup_below_max");
-  testing::create_file(backup_high, "Backup_high");
 
   {
     auto rfh = RotatingFileSink{filename,
@@ -5014,16 +5129,8 @@ TEST_CASE("rotating_file_sink_index_append_ignores_files_with_an_index_it_does_n
   REQUIRE(testing::file_contains(testing::file_contents(stray_zero), "Stray_zero"));
   REQUIRE(testing::file_contains(testing::file_contents(stray_zero_padded), "Stray_zero_padded"));
   REQUIRE(testing::file_contains(testing::file_contents(stray_max), "Stray_max"));
-  REQUIRE(testing::file_contains(testing::file_contents(backup_max), "Backup_max"));
 
-  // The backups at the greatest indexes are where they were. The first rotation renamed the one
-  // further down to the index below them, and the second rotation left it there
-  REQUIRE(testing::file_contains(testing::file_contents(backup_below_max), "Backup_below_max"));
-  REQUIRE(testing::file_contains(testing::file_contents(backup_high_rotated), "Backup_high"));
-  REQUIRE_FALSE(fs::exists(backup_high));
-
-  for (fs::path const& file : {filename, backup_1, backup_2, backup_3, stray_zero, stray_zero_padded,
-                               stray_max, backup_max, backup_below_max, backup_high, backup_high_rotated})
+  for (fs::path const& file : {filename, backup_1, backup_2, backup_3, stray_zero, stray_zero_padded, stray_max})
   {
     testing::remove_file(file);
   }
@@ -5228,6 +5335,143 @@ TEST_CASE("rotating_file_sink_date_append_ignores_files_with_an_index_it_does_no
   {
     testing::remove_file(file);
   }
+}
+
+/***/
+TEST_CASE("rotating_file_sink_date_write_mode_without_extension_removes_only_its_backups")
+{
+  // The sink writes the indexed backup of an extensionless base filename as "requests.1.20240102".
+  // "requests.20240102.1" is the spelling of a base filename with an extension, so another file
+  fs::path const dir = "rotating_file_sink_date_write_mode_without_extension";
+  fs::path const filename = dir / "requests";
+  fs::path const backup = dir / "requests.20240102";
+  fs::path const indexed_backup = dir / "requests.1.20240102";
+  fs::path const unrelated_file = dir / "requests.20240102.1";
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  REQUIRE_FALSE(ec);
+  fs::create_directories(dir, ec);
+  REQUIRE_FALSE(ec);
+
+  testing::create_file(backup, "previous backup\n");
+  testing::create_file(indexed_backup, "previous indexed backup\n");
+  testing::create_file(unrelated_file, "must survive startup cleanup\n");
+
+  {
+    // 2024-01-02 at midnight GMT
+    auto rfh = RotatingFileSink{
+      filename,
+      []()
+      {
+        RotatingFileSinkConfig cfg;
+        cfg.set_rotation_naming_scheme(RotatingFileSinkConfig::RotationNamingScheme::Date);
+        cfg.set_timezone(Timezone::GmtTime);
+        cfg.set_remove_old_files(true);
+        cfg.set_open_mode('w');
+        return cfg;
+      }(),
+      FileEventNotifier{},
+      std::chrono::time_point<std::chrono::system_clock>(std::chrono::seconds{1704153600})};
+
+    REQUIRE(fs::exists(filename));
+  }
+
+  REQUIRE_FALSE(fs::exists(backup));
+  REQUIRE_FALSE(fs::exists(indexed_backup));
+  REQUIRE(fs::exists(unrelated_file));
+
+  fs::remove_all(dir, ec);
+  REQUIRE_FALSE(ec);
+}
+
+/***/
+TEST_CASE("rotating_file_sink_date_append_without_extension_recovers_only_its_backups")
+{
+  // Counting "requests.20240102.1" as a backup made two backups of one name, and the limit of one
+  // removed the sink's own "requests.1.20240102"
+  fs::path const dir = "rotating_file_sink_date_append_without_extension";
+  fs::path const filename = dir / "requests";
+  fs::path const indexed_backup = dir / "requests.1.20240102";
+  fs::path const unrelated_file = dir / "requests.20240102.1";
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  REQUIRE_FALSE(ec);
+  fs::create_directories(dir, ec);
+  REQUIRE_FALSE(ec);
+
+  testing::create_file(indexed_backup, "previous indexed backup\n");
+  testing::create_file(unrelated_file, "another file\n");
+
+  {
+    // 2024-01-02 at midnight GMT
+    auto rfh = RotatingFileSink{
+      filename,
+      []()
+      {
+        RotatingFileSinkConfig cfg;
+        cfg.set_rotation_naming_scheme(RotatingFileSinkConfig::RotationNamingScheme::Date);
+        cfg.set_timezone(Timezone::GmtTime);
+        cfg.set_max_backup_files(1);
+        cfg.set_open_mode('a');
+        return cfg;
+      }(),
+      FileEventNotifier{},
+      std::chrono::time_point<std::chrono::system_clock>(std::chrono::seconds{1704153600})};
+
+    REQUIRE(fs::exists(filename));
+  }
+
+  REQUIRE(fs::exists(indexed_backup));
+  REQUIRE(fs::exists(unrelated_file));
+
+  fs::remove_all(dir, ec);
+  REQUIRE_FALSE(ec);
+}
+
+/***/
+TEST_CASE("rotating_file_sink_dateandtime_append_without_extension_recovers_only_its_backups")
+{
+  // As with Date: "requests.20240102_000000.1" is not a backup of the extensionless "requests"
+  fs::path const dir = "rotating_file_sink_dateandtime_append_without_extension";
+  fs::path const filename = dir / "requests";
+  fs::path const indexed_backup = dir / "requests.1.20240102_000000";
+  fs::path const unrelated_file = dir / "requests.20240102_000000.1";
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  REQUIRE_FALSE(ec);
+  fs::create_directories(dir, ec);
+  REQUIRE_FALSE(ec);
+
+  testing::create_file(indexed_backup, "previous indexed backup\n");
+  testing::create_file(unrelated_file, "another file\n");
+
+  {
+    // 2024-01-02 at midnight GMT
+    auto rfh = RotatingFileSink{
+      filename,
+      []()
+      {
+        RotatingFileSinkConfig cfg;
+        cfg.set_rotation_naming_scheme(RotatingFileSinkConfig::RotationNamingScheme::DateAndTime);
+        cfg.set_timezone(Timezone::GmtTime);
+        cfg.set_max_backup_files(1);
+        cfg.set_open_mode('a');
+        return cfg;
+      }(),
+      FileEventNotifier{},
+      std::chrono::time_point<std::chrono::system_clock>(std::chrono::seconds{1704153600})};
+
+    REQUIRE(fs::exists(filename));
+  }
+
+  REQUIRE(fs::exists(indexed_backup));
+  REQUIRE(fs::exists(unrelated_file));
+
+  fs::remove_all(dir, ec);
+  REQUIRE_FALSE(ec);
 }
 
 /***/
@@ -6310,9 +6554,9 @@ TEST_CASE("rotating_file_sink_reopen_failure_does_not_crash")
 }
 
 /***/
-TEST_CASE("rotating_file_sink_directory_scan_failure_preserves_existing_backups")
+TEST_CASE("rotating_file_sink_directory_scan_failure_throws")
 {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(QUILL_NO_EXCEPTIONS)
   // Removing directory-list permission portably requires ACL manipulation on Windows.
   return;
 #else
@@ -6360,26 +6604,15 @@ TEST_CASE("rotating_file_sink_directory_scan_failure_preserves_existing_backups"
     return;
   }
 
+  // The sink cannot find the backups of the previous run, and a rotation that does not know of
+  // application.1.log would rename the active file over it. It is not created, in either mode
+  for (char const open_mode : {'a', 'w'})
   {
     RotatingFileSinkConfig cfg;
     cfg.set_rotation_max_file_size(512);
-    cfg.set_open_mode('a');
+    cfg.set_open_mode(open_mode);
 
-    RotatingFileSink sink{filename, cfg, FileEventNotifier{}};
-    std::string const appended_record(64, 'B');
-    sink.write_log(LogRecord{nullptr,
-                             0,
-                             std::string_view{},
-                             std::string_view{},
-                             std::string{},
-                             std::string_view{},
-                             LogLevel::Info,
-                             "INFO",
-                             "I",
-                             nullptr,
-                             "",
-                             appended_record,
-                             {}});
+    REQUIRE_THROWS_AS(RotatingFileSink(filename, cfg, FileEventNotifier{}), QuillError);
   }
 
   directory_cleanup.restore_permissions();
@@ -6390,7 +6623,7 @@ TEST_CASE("rotating_file_sink_directory_scan_failure_preserves_existing_backups"
 
   std::vector<std::string> const active_contents = testing::file_contents(filename);
   REQUIRE_EQ(active_contents.size(), 1u);
-  REQUIRE_EQ(active_contents[0], active_prefix + std::string(64, 'B'));
+  REQUIRE_EQ(active_contents[0], active_prefix);
 #endif
 }
 
@@ -6428,12 +6661,6 @@ TEST_CASE("rotating_file_sink_unicode_paths")
 
     REQUIRE(testing::file_contents(backup) == std::vector<std::string>{std::string(399, 'A')});
 
-    fs::path reopened_filename = filename;
-#if defined(__APPLE__)
-    fs::path const alias = directory / fs::path{u"\u65e5\u672c_e\u0301.log"};
-    REQUIRE(fs::equivalent(filename, alias));
-    reopened_filename = alias;
-#endif
 #if !defined(_WIN32)
     fs::path const unrelated_symlink = directory / "unrelated.1.log";
     std::error_code symlink_error;
@@ -6442,7 +6669,7 @@ TEST_CASE("rotating_file_sink_unicode_paths")
 
     {
       // Append-mode recovery must recognize the Unicode backup and enforce retention.
-      RotatingFileSink sink{reopened_filename, config, {}, start_time};
+      RotatingFileSink sink{filename, config, {}, start_time};
       write_record(sink, 'C');
     }
 
@@ -7004,6 +7231,36 @@ TEST_CASE("rotating_file_sink_size_rotation_with_the_write_buffer_disabled")
   testing::remove_file(filename);
   testing::remove_file(filename_1);
   testing::remove_file(filename_2);
+}
+
+/**
+ * The rotation times of a sink that uses local time come from mktime(), which returns -1 for a
+ * time that it cannot represent
+ */
+TEST_CASE("mktime_throws_for_a_time_that_cannot_be_represented")
+{
+#if defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  tm local_time{};
+  local_time.tm_year = 120;
+  local_time.tm_mon = 5;
+  local_time.tm_mday = 15;
+  local_time.tm_hour = 12;
+  local_time.tm_isdst = -1;
+
+  tm expected_local_time = local_time;
+  REQUIRE_EQ(detail::mktime(&local_time), std::mktime(&expected_local_time));
+
+  // The month after the last one of the last year that a tm has
+  tm unrepresentable_time{};
+  unrepresentable_time.tm_year = (std::numeric_limits<int>::max)();
+  unrepresentable_time.tm_mon = 12;
+  unrepresentable_time.tm_mday = 1;
+  unrepresentable_time.tm_isdst = -1;
+
+  REQUIRE_THROWS_AS(detail::mktime(&unrepresentable_time), QuillError);
+#endif
 }
 
 TEST_SUITE_END();

@@ -14,6 +14,7 @@
   #include <array>
   #include <cstdint>
   #include <cstdio>
+  #include <cstdlib>
   #include <cstring>
   #include <string>
   #include <string_view>
@@ -34,9 +35,6 @@
   #include <io.h>
   #include <windows.h>
 #else
-  #ifndef QUILL_MODULE
-    #include <cstdlib>
-  #endif
   #include <unistd.h>
 #endif
 
@@ -163,7 +161,8 @@ public:
    * Valid options for the colour mode are:
    *   - Always: Colours are always enabled.
    *   - Automatic: Colours are enabled automatically based on the environment
-   *     (e.g., terminal support).
+   *     (e.g., terminal support), and are disabled when the NO_COLOR environment variable has a
+   *     value, see https://no-color.org.
    *   - Never: Colours are never enabled.
    *
    * The default value is 'Automatic'.
@@ -224,18 +223,12 @@ public:
    * @brief Constructor with custom ConsoleColours
    * config
    */
-  explicit ConsoleSink(ConsoleSinkConfig const& config = ConsoleSinkConfig{},
-                       FileEventNotifier file_event_notifier = FileEventNotifier{})
-    : StreamSink{config.stream(), nullptr, config.override_pattern_formatter_options(),
-                 std::move(file_event_notifier)},
+  QUILL_ATTRIBUTE_COLD explicit ConsoleSink(ConsoleSinkConfig const& config = ConsoleSinkConfig{},
+                                            FileEventNotifier file_event_notifier = FileEventNotifier{})
+    : StreamSink{_validated_stream(config.stream()), nullptr,
+                 config.override_pattern_formatter_options(), std::move(file_event_notifier)},
       _config(config)
   {
-    if (QUILL_UNLIKELY(_config.stream() != "stdout" && _config.stream() != "stderr"))
-    {
-      QUILL_THROW(
-        QuillError{"Invalid stream name in ConsoleSink constructor, must be 'stdout' or 'stderr'"});
-    }
-
     _colours_enabled = _use_colours(_file, _config.colour_mode());
   }
 
@@ -311,6 +304,21 @@ protected:
   ConsoleSinkConfig _config;
 
 private:
+  /**
+   * Checked before the StreamSink is constructed, which takes any other name for the path of a
+   * file and creates its directories
+   */
+  QUILL_NODISCARD static std::string const& _validated_stream(std::string const& stream)
+  {
+    if (QUILL_UNLIKELY(stream != "stdout" && stream != "stderr"))
+    {
+      QUILL_THROW(
+        QuillError{"Invalid stream name in ConsoleSink constructor, must be 'stdout' or 'stderr'"});
+    }
+
+    return stream;
+  }
+
   /** Whether to write colour codes to the stream for the configured colour mode */
   QUILL_NODISCARD QUILL_ATTRIBUTE_COLD static bool _use_colours(FILE* file, ConsoleSinkConfig::ColourMode colour_mode) noexcept
   {
@@ -328,14 +336,29 @@ private:
       return true;
     }
 
-    return ansi_enabled && _is_terminal_output(file) && _supports_colour_output();
+    return ansi_enabled && !_is_no_colour_requested() && _is_terminal_output(file) &&
+      _supports_colour_output();
 #else
     if (colour_mode == ConsoleSinkConfig::ColourMode::Always)
     {
       return true;
     }
 
-    return _is_terminal_output(file) && _supports_colour_output();
+    return !_is_no_colour_requested() && _is_terminal_output(file) && _supports_colour_output();
+#endif
+  }
+
+  /** @return true if the NO_COLOR environment variable has a value, see https://no-color.org */
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD static bool _is_no_colour_requested() noexcept
+  {
+#if defined(_MSC_VER)
+    // Without a buffer the call only reports the size that the value needs, with its terminator
+    size_t required_size{0};
+    (void)::getenv_s(&required_size, nullptr, 0, "NO_COLOR");
+    return required_size > 1;
+#else
+    char const* const no_colour = std::getenv("NO_COLOR");
+    return (no_colour != nullptr) && (no_colour[0] != '\0');
 #endif
   }
 
@@ -380,7 +403,9 @@ private:
   QUILL_NODISCARD QUILL_ATTRIBUTE_COLD static bool _is_terminal_output(FILE* file) noexcept
   {
 #ifdef _WIN32
-    return _isatty(_fileno(file)) != 0;
+    // The stream of a process without a console has no file descriptor
+    int const fd = _fileno(file);
+    return (fd >= 0) && (_isatty(fd) != 0);
 #else
     return ::isatty(fileno(file)) != 0;
 #endif
@@ -390,9 +415,10 @@ private:
   /***/
   QUILL_ATTRIBUTE_COLD static bool _activate_ansi_support(FILE* file) noexcept
   {
-    // Try to enable ANSI support for Windows console
-    auto const out_handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
-    if (out_handle == INVALID_HANDLE_VALUE)
+    // Try to enable ANSI support for Windows console. The stream of a process without a console
+    // has no handle
+    HANDLE const out_handle = _get_stream_handle(file);
+    if (out_handle == nullptr)
     {
       return false;
     }

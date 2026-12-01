@@ -8,19 +8,28 @@
 using namespace quill;
 
 #if !defined(QUILL_NO_EXCEPTIONS)
-namespace
+// GCC 8 can warn about the defaulted LoggerImpl destructor when the options type has internal
+// linkage and the specialization is used only for RTTI.
+namespace frontend_options_queue_mismatch_test
 {
 struct BoundedDroppingFrontendOptions : FrontendOptions
 {
   static constexpr QueueType queue_type = QueueType::BoundedDropping;
 };
-} // namespace
+
+// The values of FrontendOptions, so that its loggers can be created next to the default ones
+struct RenamedFrontendOptions : FrontendOptions
+{
+};
+} // namespace frontend_options_queue_mismatch_test
 #endif
 
 /***/
 TEST_CASE("frontend_options_queue_mismatch")
 {
 #if !defined(QUILL_NO_EXCEPTIONS)
+  using namespace frontend_options_queue_mismatch_test;
+
   // Querying the capacity creates this thread's queue with the default FrontendOptions, before
   // any logger exists. A logger with another queue type would reinterpret that queue.
   REQUIRE_EQ(Frontend::get_thread_local_queue_capacity(), FrontendOptions::initial_queue_capacity);
@@ -40,6 +49,18 @@ TEST_CASE("frontend_options_queue_mismatch")
   #if defined(_WIN32)
   // So does the per-thread CRT signal handler
   REQUIRE_THROWS_AS(init_signal_handler<BoundedDroppingFrontendOptions>({SIGTERM}), QuillError);
+  #endif
+
+  #if QUILL_USE_RTTI
+  // A logger is not returned as the logger type of another frontend
+  using RenamedFrontend = FrontendImpl<RenamedFrontendOptions>;
+  Logger* logger = Frontend::create_or_get_logger("frontend_options_queue_mismatch_default", sink);
+
+  REQUIRE_THROWS_AS((void)RenamedFrontend::get_logger("frontend_options_queue_mismatch_default"), QuillError);
+  REQUIRE_THROWS_AS((void)RenamedFrontend::get_valid_logger(), QuillError);
+  REQUIRE_EQ(Frontend::get_valid_logger(), logger);
+
+  Frontend::remove_logger(logger);
   #endif
 #endif
 }

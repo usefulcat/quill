@@ -1,5 +1,11 @@
 #include "doctest/doctest.h"
 
+// ArchiveFileSink hides the get_filename() of FileSink, as a sink of an application may. GCC
+// reports it at the hidden function, so the warning is disabled before the includes
+#if defined(__GNUC__) || defined(__clang__)
+  #pragma GCC diagnostic ignored "-Woverloaded-virtual"
+#endif
+
 #include "quill/core/Filesystem.h"
 #include "quill/core/QuillError.h"
 #include "quill/core/SinkManager.h"
@@ -224,9 +230,24 @@ TEST_CASE("get_sink_finds_non_path_sink_names_while_a_file_sink_exists")
 #if !defined(QUILL_NO_EXCEPTIONS)
     REQUIRE_THROWS_AS((void)SinkManager::instance().get_sink("missing/sink"), QuillError);
 #endif
+
+    // A sink that is not a file sink can have the path of a file as its name. It is found by
+    // that name, and it is not the sink of that file
+    std::error_code ec;
+    fs::path const non_file_sink_path =
+      fs::canonical(fs::temp_directory_path(), ec) / "sink_manager_non_file_sink";
+    REQUIRE_FALSE(ec);
+
+    std::shared_ptr<Sink> path_named_sink =
+      SinkManager::instance().create_or_get_sink<NullSink>(non_file_sink_path.string());
+    REQUIRE_EQ(SinkManager::instance().get_sink(non_file_sink_path.string()), path_named_sink);
+
+#if !defined(QUILL_NO_EXCEPTIONS)
+    REQUIRE_THROWS_AS((void)SinkManager::instance().get_file_sink(non_file_sink_path), QuillError);
+#endif
   }
 
-  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 3);
+  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 4);
   std::remove(file_name.data());
 }
 
@@ -291,6 +312,11 @@ TEST_CASE("file_sink_retargeted_symlink_returns_sink_of_new_target")
     fs::create_symlink(second_target.filename(), symlink_path, ec);
     REQUIRE_FALSE(ec);
 
+  #if !defined(QUILL_NO_EXCEPTIONS)
+    // Nor does the path, which names a file that has no sink yet
+    REQUIRE_THROWS_AS((void)SinkManager::instance().get_file_sink(symlink_path), QuillError);
+  #endif
+
     std::shared_ptr<Sink> second_sink =
       SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), FileSinkConfig{});
     REQUIRE_NE(second_sink, first_sink);
@@ -311,6 +337,87 @@ TEST_CASE("file_sink_retargeted_symlink_returns_sink_of_new_target")
   fs::remove(first_target, ec);
   fs::remove(second_target, ec);
   fs::remove(base_dir, ec);
+  REQUIRE_FALSE(ec);
+#endif
+}
+
+/***/
+TEST_CASE("file_sink_is_found_by_path_after_its_symlink_target_was_removed")
+{
+#if !defined(_WIN32)
+  fs::path const base_dir = fs::path{"sink_manager_removed_symlink_target_dir"};
+  fs::path const target = base_dir / "daily.log";
+  fs::path const symlink_path = base_dir / "current.log";
+
+  std::error_code ec;
+  fs::create_directories(base_dir, ec);
+  REQUIRE_FALSE(ec);
+
+  std::ofstream{target}.close();
+
+  fs::create_symlink(target.filename(), symlink_path, ec);
+  if (ec)
+  {
+    fs::remove(target, ec);
+    fs::remove(base_dir, ec);
+    return;
+  }
+
+  {
+    std::shared_ptr<Sink> sink =
+      SinkManager::instance().create_or_get_sink<FileSink>(symlink_path.string(), FileSinkConfig{});
+    REQUIRE_EQ(SinkManager::instance().get_file_sink(symlink_path), sink);
+
+    // The link leads nowhere now. The sink still has the file open, and is found by the path
+    // that it was created with, as it is by that name
+    fs::remove(target, ec);
+    REQUIRE_FALSE(ec);
+
+    REQUIRE_EQ(SinkManager::instance().get_sink(symlink_path.string()), sink);
+    REQUIRE_EQ(SinkManager::instance().get_file_sink(symlink_path), sink);
+  }
+
+  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1);
+
+  fs::remove(symlink_path, ec);
+  fs::remove(base_dir, ec);
+  REQUIRE_FALSE(ec);
+#endif
+}
+
+/***/
+TEST_CASE("file_sink_is_found_by_path_after_its_directory_was_renamed")
+{
+#if !defined(_WIN32)
+  fs::path const base_dir = fs::path{"sink_manager_renamed_dir"};
+  fs::path const renamed_dir = fs::path{"sink_manager_renamed_dir_moved"};
+
+  std::error_code ec;
+  fs::remove_all(renamed_dir, ec);
+  fs::create_directories(base_dir, ec);
+  REQUIRE_FALSE(ec);
+
+  // The path as the sink is registered with it
+  fs::path const file = fs::canonical(base_dir, ec) / "app.log";
+  REQUIRE_FALSE(ec);
+
+  {
+    std::shared_ptr<Sink> sink =
+      SinkManager::instance().create_or_get_sink<FileSink>(file.string(), FileSinkConfig{});
+    REQUIRE_EQ(SinkManager::instance().get_file_sink(file), sink);
+
+    // The path cannot be normalized without its directory. The sink still has the file open,
+    // and is found by the path that it was created with, as it is by that name
+    fs::rename(base_dir, renamed_dir, ec);
+    REQUIRE_FALSE(ec);
+
+    REQUIRE_EQ(SinkManager::instance().get_sink(file.string()), sink);
+    REQUIRE_EQ(SinkManager::instance().get_file_sink(file), sink);
+  }
+
+  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1);
+
+  fs::remove_all(renamed_dir, ec);
   REQUIRE_FALSE(ec);
 #endif
 }
@@ -365,11 +472,13 @@ TEST_CASE("file_sink_path_and_name_overloads_share_sinks")
     auto unicode_sink = manager.create_or_get_file_sink<FileSink>(unicode_file);
     REQUIRE(fs::equivalent(unicode_sink->get_filename(), unicode_file));
     REQUIRE_EQ(manager.create_or_get_file_sink<FileSink>(fs::absolute(unicode_file)), unicode_sink);
+    REQUIRE_EQ(manager.get_file_sink(unicode_file), unicode_sink);
 
     // A path and a narrow name that spell the same file share one sink
     auto ascii_sink = manager.create_file_sink<FileSink>(ascii_file);
     REQUIRE_EQ(manager.create_or_get_sink<FileSink>(ascii_file.string()), ascii_sink);
     REQUIRE_EQ(manager.get_sink(ascii_file.string()), ascii_sink);
+    REQUIRE_EQ(manager.get_file_sink(ascii_file), ascii_sink);
 
 #if !defined(QUILL_NO_EXCEPTIONS)
     REQUIRE_THROWS_AS((void)manager.create_file_sink<FileSink>(unicode_file), QuillError);
@@ -428,7 +537,10 @@ TEST_CASE("file_sink_windows_case_aliases_return_same_sink")
 
     fs::path actual_filename;
     fs::path distinct_case_filename;
-    uint32_t expected_cleanup_count{1};
+
+    // A sink is registered by its path and also by the file it opened, when the two differ
+    uint32_t const entries_per_sink = (append_option == FilenameAppendOption::StartDate) ? 2u : 1u;
+    uint32_t expected_cleanup_count{entries_per_sink};
     {
       auto file_sink = SinkManager::instance().create_or_get_sink<FileSink>(
         (directory / "case_alias.log").string(), config);
@@ -450,7 +562,7 @@ TEST_CASE("file_sink_windows_case_aliases_return_same_sink")
       if (!aliases)
       {
         distinct_case_filename = case_sink->get_filename();
-        ++expected_cleanup_count;
+        expected_cleanup_count += entries_per_sink;
       }
     }
 
@@ -583,13 +695,57 @@ TEST_CASE("file_sink_windows_extended_path_aliases_return_same_sink")
         REQUIRE_EQ(fs::file_size(actual_filename), 10u);
       }
 
-      REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1u);
+      // A sink is registered by its path and also by the file it opened, when the two differ
+      uint32_t const expected_cleanup_count = (append_option == FilenameAppendOption::StartDate) ? 2u : 1u;
+      REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), expected_cleanup_count);
       REQUIRE(fs::remove(actual_filename));
     }
   }
 
   REQUIRE(fs::remove(directory));
 #endif
+}
+
+/***/
+TEST_CASE("file_sink_with_a_date_suffix_is_found_by_the_file_it_opened")
+{
+  std::string const configured_name{"sink_manager_date_suffix.log"};
+
+  FileSinkConfig dated_config;
+  dated_config.set_open_mode('w');
+  dated_config.set_filename_append_option(FilenameAppendOption::StartDate);
+
+  FileSinkConfig truncating_config;
+  truncating_config.set_open_mode('w');
+
+  fs::path opened_filename;
+
+  {
+    auto& manager = SinkManager::instance();
+    auto file_sink = manager.create_or_get_sink<FileSink>(configured_name, dated_config);
+    opened_filename = file_sink->get_filename();
+    REQUIRE(opened_filename.filename() != fs::path{configured_name});
+
+    file_sink->write_log(LogRecord{
+      nullptr, 0, {}, {}, {}, {}, LogLevel::Info, "INFO", "I", nullptr, {}, "preserved\n", {}});
+    file_sink->flush_sink(SinkFlushReason::Explicit);
+
+    REQUIRE_EQ(manager.get_sink(configured_name), file_sink);
+    REQUIRE_EQ(manager.get_sink(opened_filename.string()), file_sink);
+    REQUIRE_EQ(manager.get_file_sink(opened_filename), file_sink);
+
+    // Each creation by the opened file returns its sink instead of truncating the file
+    REQUIRE_EQ(manager.create_or_get_sink<FileSink>(opened_filename.string(), truncating_config), file_sink);
+    REQUIRE_EQ(manager.create_or_get_file_sink<FileSink>(opened_filename, truncating_config), file_sink);
+#if !defined(QUILL_NO_EXCEPTIONS)
+    REQUIRE_THROWS_AS((void)manager.create_sink<FileSink>(opened_filename.string(), truncating_config), QuillError);
+#endif
+    REQUIRE_EQ(fs::file_size(opened_filename), 10u);
+  }
+
+  // The sink is registered by its path and by the file it opened
+  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 2u);
+  REQUIRE(fs::remove(opened_filename));
 }
 
 TEST_CASE("recreating_expired_sink_with_same_name_keeps_single_registry_entry")
@@ -782,6 +938,36 @@ TEST_CASE("file_sink_with_string_lvalue_constructor_can_be_created")
       SinkManager::instance().create_or_get_sink<StringLvalueFileSink>(filename);
     REQUIRE(sink);
     REQUIRE_EQ(SinkManager::instance().create_or_get_file_sink<StringLvalueFileSink>(fs::path{filename}), sink);
+  }
+
+  REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1u);
+  REQUIRE(fs::remove(filename));
+}
+
+/***/
+class ArchiveFileSink : public FileSink
+{
+public:
+  using FileSink::FileSink;
+
+  // An overload that hides the get_filename() of FileSink
+  fs::path get_filename(uint32_t archive_index) const
+  {
+    return FileSink::get_filename().string() + "." + std::to_string(archive_index);
+  }
+};
+
+/***/
+TEST_CASE("file_sink_with_a_get_filename_overload_can_be_created")
+{
+  std::string const filename{"file_sink_with_a_get_filename_overload.log"};
+
+  {
+    std::shared_ptr<ArchiveFileSink> const sink =
+      SinkManager::instance().create_or_get_sink<ArchiveFileSink>(filename);
+    REQUIRE(sink);
+    REQUIRE_EQ(SinkManager::instance().get_sink(filename), sink);
+    REQUIRE_EQ(sink->get_filename(1).filename(), fs::path{filename + ".1"});
   }
 
   REQUIRE_EQ(SinkManager::instance().cleanup_unused_sinks(), 1u);

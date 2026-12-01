@@ -37,12 +37,15 @@ QUILL_BEGIN_NAMESPACE
 
 namespace detail
 {
-/** decode_element() converts wide strings to UTF-8 on Windows, which the narrow variant formatter needs */
+/**
+ * decode_element() converts wide strings to UTF-8 on Windows, which the narrow variant formatter
+ * needs. The cv qualifiers of an alternative are stripped, so that e.g. int const uses the codec
+ * of int
+ */
 template <typename T>
 struct DecodedVariantAlternative
 {
-  using type =
-    std::remove_cv_t<std::remove_reference_t<decltype(decode_element<T>(std::declval<std::byte*&>()))>>;
+  using type = remove_cvref_t<decltype(decode_element<remove_cvref_t<T>>(std::declval<std::byte*&>()))>;
 };
 
 template <typename T>
@@ -127,16 +130,14 @@ private:
   using VariantType = std::variant<Types...>;
   using DecodedVariantValueType = std::variant<detail::decoded_variant_alternative_t<Types>...>;
   using DecodedVariantType = detail::DecodedVariant<detail::decoded_variant_alternative_t<Types>...>;
-  static constexpr bool can_preserve_valueless_state = std::is_same_v<DecodedVariantValueType, VariantType>;
-
-  static_assert(fmtquill::detail::is_variant_formattable<DecodedVariantValueType, char>::value,
-                "Codec<std::variant<Types...>> requires the decoded variant type to be formattable "
-                "by bundled fmt.");
+  // The valueless state is kept by a copy of the variant
+  static constexpr bool can_preserve_valueless_state =
+    std::is_same_v<DecodedVariantValueType, VariantType> && std::is_copy_constructible_v<VariantType>;
 
   template <size_t Index>
   static DecodedVariantType decode_alternative(std::byte*& buffer)
   {
-    using OriginalType = std::variant_alternative_t<Index, VariantType>;
+    using OriginalType = detail::remove_cvref_t<std::variant_alternative_t<Index, VariantType>>;
     auto decoded_value = detail::decode_element<OriginalType>(buffer);
     return detail::make_decoded_variant<Index, DecodedVariantType>(std::move(decoded_value));
   }
@@ -253,6 +254,14 @@ public:
 
   static void decode_and_store_arg(std::byte*& buffer, DynamicFormatArgStore* args_store)
   {
+    // The check lives here rather than at class scope so that decode-only nested use of this
+    // codec, e.g. for a member of a type with a formatter of its own, does not require a
+    // formatter for every alternative.
+    static_assert(
+      fmtquill::detail::is_variant_formattable<DecodedVariantValueType, char>::value,
+      "Codec<std::variant<Types...>> requires the decoded variant type to be formattable "
+      "by bundled fmt.");
+
     args_store->push_back(decode_arg(buffer));
   }
 };

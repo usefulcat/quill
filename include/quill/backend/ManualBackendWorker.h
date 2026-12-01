@@ -80,6 +80,7 @@ public:
 
     options.sleep_duration = std::chrono::nanoseconds{0};
     options.enable_yield_when_idle = false;
+    options.spin_wait_duration = std::chrono::nanoseconds{0};
     _backend_worker->_init(options);
     _allow_thread_migration = allow_thread_migration;
 
@@ -114,8 +115,13 @@ public:
       "ManualBackendWorker::shutdown() must be called from the same thread that called init() "
       "unless thread migration is enabled");
 
-    _backend_worker->_exit();
+    // As Backend::stop(): an error of the final drain is reported, and the worker still stops
+    _backend_worker->_run_guarded([this]() { _backend_worker->_exit(); });
+    _backend_worker->_clear_backend_thread_flag();
+    _backend_worker->_clear_backend_running_flag();
     _backend_worker->_worker_thread_id.store(0);
+    _backend_worker->_release_scratch_state();
+    _backend_worker->_release_option_callables();
     _started = false;
   }
 
@@ -136,6 +142,9 @@ public:
     QUILL_ASSERT(_backend_worker->_options.enable_yield_when_idle == false,
                  "ManualBackendWorker::poll_one() requires init() to be called first with "
                  "enable_yield_when_idle = false");
+    QUILL_ASSERT(_backend_worker->_options.spin_wait_duration.count() == 0,
+                 "ManualBackendWorker::poll_one() requires init() to be called first with "
+                 "spin_wait_duration = 0");
     QUILL_ASSERT(
       _allow_thread_migration || (_backend_worker->_worker_thread_id.load() == detail::get_thread_id()),
       "ManualBackendWorker::poll_one() must be called from the thread that called init() unless "

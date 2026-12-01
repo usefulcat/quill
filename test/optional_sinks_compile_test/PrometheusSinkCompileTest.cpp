@@ -5,10 +5,12 @@
 
 #include <prometheus/histogram.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -104,6 +106,27 @@ int main()
     // prometheus-cpp rejects unsorted bucket boundaries
   }
 
+  // The series of the sink joins the family that the application registered. Unregistering it
+  // must leave that family, which still has the series of the application, in the registry
+  prometheus_sink->register_histogram(app_latency, "Application latency", {0.1, 0.5});
+  prometheus_sink->unregister_metric(app_latency);
+
+  // The application registers a family and keeps it, without a series yet. The series of the
+  // sink joins it and is unregistered, which leaves the family without series. It is still the
+  // family of the application, which adds its series to it afterwards
+  auto& app_owned_family = prometheus::BuildHistogram()
+                             .Name("app_owned_seconds")
+                             .Help("Application owned")
+                             .Register(prometheus_sink->registry());
+
+  quill::MetricMetadata const* app_owned =
+    quill::Frontend::create_metric("app_owned_seconds", "app_owned_seconds", {{"source", "quill"}});
+
+  prometheus_sink->register_histogram(app_owned, "Application owned", {0.1, 0.5});
+  prometheus_sink->unregister_metric(app_owned);
+
+  app_owned_family.Add({{"source", "app"}}, prometheus::Histogram::BucketBoundaries{0.1, 0.5}).Observe(0.2);
+
   // A family registration with invalid buckets must be rejected, because a later registration of
   // the family does not replace the buckets its runtime series are created with
   try
@@ -117,6 +140,93 @@ int main()
 
   prometheus_sink->register_histogram_family("batch_size", "Batch size", {1.0, 10.0});
 
+  // A summary window that prometheus-cpp would divide by zero for, or rotate without end, is
+  // rejected before anything is registered, so the corrected registration succeeds
+  quill::MetricMetadata const* response_size =
+    quill::Frontend::create_metric("response_size_bytes", "response_size_bytes", {{"route", "a"}});
+
+  struct SummaryWindow
+  {
+    std::chrono::milliseconds max_age;
+    int age_buckets;
+  };
+
+  // The last two cannot be converted to the duration that prometheus-cpp keeps the window in
+  SummaryWindow const invalid_summary_windows[] = {{std::chrono::seconds{60}, 0},
+                                                   {std::chrono::seconds{60}, -1},
+                                                   {std::chrono::milliseconds{0}, 5},
+                                                   {(std::chrono::milliseconds::max)(), 5},
+                                                   {(std::chrono::milliseconds::min)(), 5}};
+
+  size_t accepted_invalid_summaries{0};
+  for (SummaryWindow const& window : invalid_summary_windows)
+  {
+    try
+    {
+      prometheus_sink->register_summary(response_size, "Response size", {{0.5, 0.05}},
+                                        window.max_age, window.age_buckets);
+      ++accepted_invalid_summaries;
+    }
+    catch (std::exception const&)
+    {
+    }
+
+    try
+    {
+      prometheus_sink->register_summary_family("request_size_bytes", "Request size", {{0.5, 0.05}},
+                                               window.max_age, window.age_buckets);
+      ++accepted_invalid_summaries;
+    }
+    catch (std::exception const&)
+    {
+    }
+  }
+
+  prometheus_sink->register_summary(response_size, "Response size", {{0.5, 0.05}});
+  prometheus_sink->register_summary_family("request_size_bytes", "Request size", {{0.5, 0.05}});
+
+  // The bucket helpers reject NaN and infinite arguments, e.g. a width that was computed from a
+  // division by zero. prometheus-cpp takes boundaries that are NaN for sorted
+  double const not_a_number = std::numeric_limits<double>::quiet_NaN();
+  double const infinity = std::numeric_limits<double>::infinity();
+
+  struct BucketArguments
+  {
+    double first;
+    double second;
+  };
+
+  BucketArguments const invalid_bucket_arguments[] = {
+    {not_a_number, 1.0}, {infinity, 1.0}, {1.0, not_a_number}, {1.0, infinity}};
+
+  size_t accepted_invalid_buckets{0};
+  for (BucketArguments const& arguments : invalid_bucket_arguments)
+  {
+    try
+    {
+      (void)quill::PrometheusSink::linear_buckets(arguments.first, arguments.second, 3);
+      ++accepted_invalid_buckets;
+    }
+    catch (std::exception const&)
+    {
+    }
+
+    try
+    {
+      (void)quill::PrometheusSink::exponential_buckets(arguments.first, arguments.second + 1.0, 3);
+      ++accepted_invalid_buckets;
+    }
+    catch (std::exception const&)
+    {
+    }
+  }
+
+  if (quill::PrometheusSink::linear_buckets(-1.0, 0.5, 3) !=
+      quill::PrometheusSink::HistogramBuckets{-1.0, -0.5, 0.0})
+  {
+    ++accepted_invalid_buckets;
+  }
+
   quill::Logger* logger = quill::Frontend::create_or_get_logger("prometheus_logger", prometheus_sink);
 
   logger->publish_metric(requests_total, 1.0);
@@ -124,6 +234,8 @@ int main()
   logger->publish_metric(route_a_latency, 0.2);
   logger->publish_metric(queue_latency, 0.2);
   logger->publish_dynamic_metric("batch_size", {{"stage", "decode"}}, 5.0);
+  logger->publish_metric(response_size, 512.0);
+  logger->publish_dynamic_metric("request_size_bytes", {{"route", "a"}}, 256.0);
 
   logger->flush_log();
 
@@ -137,6 +249,7 @@ int main()
   ExpectedSample const expected_samples[] = {{"request_latency_seconds", "route", "a"},
                                              {"queue_latency_seconds", "queue", "orders"},
                                              {"app_latency_seconds", "source", "app"},
+                                             {"app_owned_seconds", "source", "app"},
                                              {"batch_size", "stage", "decode"}};
 
   size_t missing_samples{0};
@@ -153,8 +266,18 @@ int main()
     }
   }
 
+  if (accepted_invalid_summaries != 0)
+  {
+    std::fprintf(stderr, "%zu summaries with an invalid window were registered\n", accepted_invalid_summaries);
+  }
+
+  if (accepted_invalid_buckets != 0)
+  {
+    std::fprintf(stderr, "%zu calls of the bucket helpers had an unexpected result\n", accepted_invalid_buckets);
+  }
+
   quill::Frontend::remove_logger(logger);
   quill::Backend::stop();
 
-  return (missing_samples == 0) ? 0 : 1;
+  return ((missing_samples == 0) && (accepted_invalid_summaries == 0) && (accepted_invalid_buckets == 0)) ? 0 : 1;
 }

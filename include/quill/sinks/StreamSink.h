@@ -13,6 +13,7 @@
 #include "quill/sinks/Sink.h"
 
 #ifndef QUILL_MODULE
+  #include <algorithm>
   #include <cerrno>
   #include <cstdint>
   #include <cstdio>
@@ -127,10 +128,10 @@ public:
    *       not recover data discarded by an interrupted stdio buffer flush.
    * @throws QuillError if an invalid parameter is provided
    */
-  explicit StreamSink(fs::path stream, FILE* file = nullptr,
-                      std::optional<PatternFormatterOptions> const& override_pattern_formatter_options = std::nullopt,
-                      FileEventNotifier file_event_notifier = FileEventNotifier{},
-                      bool stream_is_unbuffered = false)
+  QUILL_ATTRIBUTE_COLD explicit StreamSink(
+    fs::path stream, FILE* file = nullptr,
+    std::optional<PatternFormatterOptions> const& override_pattern_formatter_options = std::nullopt,
+    FileEventNotifier file_event_notifier = FileEventNotifier{}, bool stream_is_unbuffered = false)
     : Sink(override_pattern_formatter_options),
       _filename(std::move(stream)),
       _file(file),
@@ -229,11 +230,50 @@ public:
   }
 
 protected:
-  QUILL_ATTRIBUTE_HOT static void _safe_fwrite(void const* ptr, size_t size, size_t count,
+#if defined(_WIN32)
+  /**
+   * @return the handle of the stream, nullptr if it has none. In a process without a console,
+   * e.g. a GUI application or a service, a standard stream has no file descriptor, or one
+   * without a handle. A negative descriptor must not be passed on: the C runtime can end the
+   * process for an invalid parameter
+   */
+  QUILL_NODISCARD static HANDLE _get_stream_handle(FILE* stream) noexcept
+  {
+    int const fd = ::_fileno(stream);
+
+    if (fd < 0)
+    {
+      return nullptr;
+    }
+
+    HANDLE const handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+
+    // -2 is what the C runtime gives for a descriptor that is not associated with a stream
+    bool const has_handle = (handle != INVALID_HANDLE_VALUE) &&
+      (handle != reinterpret_cast<HANDLE>(static_cast<intptr_t>(-2)));
+
+    return has_handle ? handle : nullptr;
+  }
+#endif
+
+  /** @return false if the write failed, which is only returned without exceptions */
+  QUILL_ATTRIBUTE_HOT static bool _safe_fwrite(void const* ptr, size_t size, size_t count,
                                                FILE* stream, bool stream_is_unbuffered)
   {
+    size_t bytes_written{0};
+    return _safe_fwrite(ptr, size, count, stream, stream_is_unbuffered, bytes_written);
+  }
+
+  /**
+   * @param bytes_written 0 when called. It counts the bytes that the stream takes, also when the
+   * write fails: an unbuffered stream has written them, while a buffered one can have discarded
+   * some of them when its flush failed
+   * @return false if the write failed, which is only returned without exceptions
+   */
+  QUILL_ATTRIBUTE_HOT static bool _safe_fwrite(void const* ptr, size_t size, size_t count, FILE* stream,
+                                               bool stream_is_unbuffered, size_t& bytes_written)
+  {
     size_t const total_bytes = size * count;
-    size_t bytes_written = 0;
 
     while (bytes_written < total_bytes)
     {
@@ -245,31 +285,33 @@ protected:
       // Instead, use WriteFile for console streams
       if ((stream == stdout) || (stream == stderr))
       {
-        HANDLE const handle = reinterpret_cast<HANDLE>(::_get_osfhandle(::_fileno(stream)));
+        HANDLE const handle = _get_stream_handle(stream);
 
-        if (QUILL_LIKELY(handle != INVALID_HANDLE_VALUE))
+        if (QUILL_UNLIKELY(handle == nullptr))
         {
-          constexpr size_t max_dword = static_cast<size_t>(~DWORD{0});
-          auto const total_bytes_remaining = static_cast<DWORD>(std::min<size_t>(remaining, max_dword));
-          DWORD bytes_written_this_call = 0;
-
-          if (QUILL_UNLIKELY(::WriteFile(handle, current_ptr, total_bytes_remaining,
-                                         &bytes_written_this_call, nullptr) == 0))
-          {
-            QUILL_THROW(QuillError{std::string{"WriteFile failed. GetLastError: "} +
-                                   std::to_string(::GetLastError())});
-          }
-
-          if (QUILL_UNLIKELY(bytes_written_this_call == 0))
-          {
-            QUILL_THROW(QuillError{"WriteFile returned 0 bytes written without error"});
-          }
-
-          bytes_written += bytes_written_this_call;
-          continue;
+          // There is nothing to write to
+          return true;
         }
 
-        // Fall through to fwrite if the handle is invalid (e.g., no console attached)
+        constexpr size_t max_dword = static_cast<size_t>(~DWORD{0});
+        auto const total_bytes_remaining = static_cast<DWORD>(std::min<size_t>(remaining, max_dword));
+        DWORD bytes_written_this_call = 0;
+
+        if (QUILL_UNLIKELY(::WriteFile(handle, current_ptr, total_bytes_remaining,
+                                       &bytes_written_this_call, nullptr) == 0))
+        {
+          QUILL_THROW_OR_RETURN_VALUE(
+            QuillError{std::string{"WriteFile failed. GetLastError: "} + std::to_string(::GetLastError())}, false);
+        }
+
+        if (QUILL_UNLIKELY(bytes_written_this_call == 0))
+        {
+          QUILL_THROW_OR_RETURN_VALUE(
+            QuillError{"WriteFile returned 0 bytes written without error"}, false);
+        }
+
+        bytes_written += bytes_written_this_call;
+        continue;
       }
 #endif
 
@@ -282,22 +324,25 @@ protected:
         {
           int const saved_errno = errno;
           std::clearerr(stream); // Reset error state
+          bytes_written += written;
+
           // Buffered fwrite can count bytes that were discarded by a failed flush.
           if (saved_errno == EINTR && stream_is_unbuffered)
           {
-            bytes_written += written;
             continue;
           }
-          QUILL_THROW(QuillError{std::string{"fwrite failed errno: "} + std::to_string(saved_errno) +
-                                 " error: " + std::strerror(saved_errno)});
+          QUILL_THROW_OR_RETURN_VALUE(QuillError{std::string{"fwrite failed errno: "} + std::to_string(saved_errno) +
+                                                 " error: " + std::strerror(saved_errno)},
+                                      false);
         }
 
         if (written == 0)
         {
           // Zero bytes written without error is unusual - treat as fatal to avoid infinite loop
-          QUILL_THROW(
+          QUILL_THROW_OR_RETURN_VALUE(
             QuillError{std::string{"fwrite returned 0 bytes written without error - stream may be "
-                                   "at EOF or in invalid state"}});
+                                   "at EOF or in invalid state"}},
+            false);
         }
 
         // Partial write succeeded - continue with remaining bytes
@@ -305,6 +350,8 @@ protected:
 
       bytes_written += written;
     }
+
+    return true;
   }
 
   QUILL_NODISCARD virtual size_t estimate_write_size(LogRecord const& record)
@@ -354,8 +401,9 @@ protected:
 
   /**
    * Flushes the stream
+   * @return false if the flush failed, which is only returned without exceptions
    */
-  QUILL_ATTRIBUTE_HOT void flush()
+  QUILL_ATTRIBUTE_HOT bool flush()
   {
     // Retry on EINTR — a signal delivered during fflush() causes it to fail transiently.
     int result{0};
@@ -364,17 +412,17 @@ protected:
       result = std::fflush(_file);
     } while (result != 0 && errno == EINTR);
 
-    if (QUILL_LIKELY(result == 0))
-    {
-      _write_occurred = false;
-    }
-    else
+    if (QUILL_UNLIKELY(result != 0))
     {
       int const saved_errno = errno;
       std::clearerr(_file); // Reset error state
-      QUILL_THROW(QuillError{std::string{"fflush failed errno: "} + std::to_string(saved_errno) +
-                             " error: " + std::strerror(saved_errno)});
+      QUILL_THROW_OR_RETURN_VALUE(QuillError{std::string{"fflush failed errno: "} + std::to_string(saved_errno) +
+                                             " error: " + std::strerror(saved_errno)},
+                                  false);
     }
+
+    _write_occurred = false;
+    return true;
   }
 
 protected:

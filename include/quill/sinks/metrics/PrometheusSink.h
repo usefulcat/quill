@@ -22,6 +22,7 @@
 #include <prometheus/summary.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -61,13 +62,14 @@ public:
    * Example: linear_buckets(0.0, 5.0, 5) -> {0, 5, 10, 15, 20}
    *
    * `start` may be negative. `width` must be > 0 so the sequence is strictly increasing, as
-   * Prometheus requires.
+   * Prometheus requires. Both must be finite.
    */
   QUILL_NODISCARD static HistogramBuckets linear_buckets(double start, double width, size_t count)
   {
-    if (width <= 0.0)
+    if (!std::isfinite(start) || !std::isfinite(width) || !(width > 0.0))
     {
-      QUILL_THROW(QuillError{"PrometheusSink::linear_buckets() requires width > 0"});
+      QUILL_THROW(QuillError{
+        "PrometheusSink::linear_buckets() requires a finite start and a finite width > 0"});
     }
 
     HistogramBuckets buckets;
@@ -89,17 +91,18 @@ public:
    *
    * Use this for quantities that span several orders of magnitude (latencies, sizes). `start` must
    * be > 0 and `factor` must be > 1 so the sequence is strictly increasing, as Prometheus requires.
+   * Both must be finite.
    */
   QUILL_NODISCARD static HistogramBuckets exponential_buckets(double start, double factor, size_t count)
   {
-    if (start <= 0.0)
+    if (!std::isfinite(start) || !(start > 0.0))
     {
-      QUILL_THROW(QuillError{"PrometheusSink::exponential_buckets() requires start > 0"});
+      QUILL_THROW(QuillError{"PrometheusSink::exponential_buckets() requires a finite start > 0"});
     }
 
-    if (factor <= 1.0)
+    if (!std::isfinite(factor) || !(factor > 1.0))
     {
-      QUILL_THROW(QuillError{"PrometheusSink::exponential_buckets() requires factor > 1"});
+      QUILL_THROW(QuillError{"PrometheusSink::exponential_buckets() requires a finite factor > 1"});
     }
 
     HistogramBuckets buckets;
@@ -161,13 +164,13 @@ public:
   };
 
   explicit PrometheusSink(Registry::InsertBehavior insert_behavior = Registry::InsertBehavior::Merge)
-    : _registry(insert_behavior)
+    : _registry(insert_behavior), _insert_behavior(insert_behavior)
   {
   }
 
   explicit PrometheusSink(ExposerConfiguration const& exposer_config,
                           Registry::InsertBehavior insert_behavior = Registry::InsertBehavior::Merge)
-    : _registry(insert_behavior)
+    : _registry(insert_behavior), _insert_behavior(insert_behavior)
   {
     if (exposer_config.uri.empty())
     {
@@ -274,6 +277,8 @@ public:
                         std::chrono::milliseconds max_age = std::chrono::seconds{60},
                         int age_buckets = 5, Labels constant_labels = {})
   {
+    _validate_summary_window(max_age, age_buckets);
+
     _register_metric<summary_family_t>(
       metric_metadata, prometheus::MetricType::Summary, std::move(help), std::move(constant_labels),
       [quantiles = _to_prometheus_quantiles(quantiles), max_age, age_buckets](
@@ -325,6 +330,8 @@ public:
                                std::chrono::milliseconds max_age = std::chrono::seconds{60},
                                int age_buckets = 5, Labels constant_labels = {})
   {
+    _validate_summary_window(max_age, age_buckets);
+
     _register_metric_family<summary_family_t>(
       metric_name, prometheus::MetricType::Summary, std::move(help), std::move(constant_labels),
       [quantiles = _to_prometheus_quantiles(quantiles), max_age, age_buckets](
@@ -333,7 +340,14 @@ public:
       });
   }
 
-  /** Removes a series and all pointer aliases; samples are ignored until it is registered again. */
+  /**
+   * Removes a series and all pointer aliases; samples are ignored until it is registered again.
+   *
+   * @note With Registry::InsertBehavior::Merge, the default, the family of the series stays in
+   * the registry after its last series is removed: the application can hold it. Its name stays
+   * reserved with its metric type and constant labels, so registering that name again with another
+   * type or other constant labels throws.
+   */
   bool unregister_metric(MetricMetadata const* metric_metadata)
   {
     MetricMetadata const& validated_metric = _validate_metric_metadata(metric_metadata);
@@ -619,7 +633,14 @@ private:
 
     if (family_it->second.metric_count == 0 && !family_it->second.keep_empty)
     {
-      std::visit([this](auto* family) { _registry.Remove(*family); }, family_it->second.family);
+      // A registry that merges gives the family of a name to every caller that registers it, so
+      // the application can hold this one, with or without series of its own. It is then left in
+      // the registry, where a family without series is not exposed
+      if (_insert_behavior != Registry::InsertBehavior::Merge)
+      {
+        std::visit([this](auto* family) { _registry.Remove(*family); }, family_it->second.family);
+      }
+
       _families.erase(family_it);
     }
   }
@@ -754,6 +775,28 @@ private:
   {
     prometheus::Histogram const histogram{bucket_boundaries};
     (void)histogram;
+  }
+
+  /**
+   * Throws for a window that prometheus::Summary does not check: it divides max_age by
+   * age_buckets, and rotates its buckets without end when the result is not positive
+   */
+  static void _validate_summary_window(std::chrono::milliseconds max_age, int age_buckets)
+  {
+    // The duration that prometheus::Summary keeps max_age in
+    using summary_duration_t = std::chrono::steady_clock::duration;
+
+    // Checked before max_age is converted, which overflows for a duration that it cannot hold
+    bool const is_valid = (age_buckets > 0) && (max_age > std::chrono::milliseconds::zero()) &&
+      (max_age <= std::chrono::duration_cast<std::chrono::milliseconds>((summary_duration_t::max)())) &&
+      (summary_duration_t{max_age}.count() >= age_buckets);
+
+    if (!is_valid)
+    {
+      QUILL_THROW(
+        QuillError{"PrometheusSink summaries require age_buckets > 0 and a max_age of at least "
+                   "age_buckets clock ticks that std::chrono::steady_clock::duration can hold"});
+    }
   }
 
   static Labels _make_metric_labels(MetricMetadata const& metric_metadata)
@@ -928,6 +971,7 @@ private:
 
 private:
   Registry _registry;
+  Registry::InsertBehavior _insert_behavior; /**< The one of _registry, which does not tell it */
   std::shared_ptr<prometheus::Collectable> _registry_collectable{
     &_registry, [](prometheus::Collectable*) noexcept {}};
   std::unique_ptr<Exposer> _exposer;

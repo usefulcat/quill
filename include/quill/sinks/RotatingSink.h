@@ -20,17 +20,12 @@
   #include <chrono>
   #include <cstdint>
   #include <ctime>
-  #include <deque>
   #include <limits>
   #include <string>
   #include <string_view>
   #include <system_error>
   #include <utility>
   #include <vector>
-#endif
-
-#if !defined(_WIN32)
-  #include <sys/stat.h>
 #endif
 
 QUILL_BEGIN_NAMESPACE
@@ -150,6 +145,9 @@ public:
    * is reached. If set to false, the oldest logs will not be overwritten when the maximum backup
    * count is reached, and log file rotation will stop until a backup file is removed. The default
    * value is true.
+   * When set to false, a rotation also does not rename a file over a backup that the sink does
+   * not track, e.g. one that an earlier run with open mode "w" and set_remove_old_files(false)
+   * left. The sink keeps writing to its current file until that backup is removed.
    * @param value True to overwrite the oldest logs, false otherwise.
    */
   QUILL_ATTRIBUTE_COLD void set_overwrite_rolled_files(bool value)
@@ -274,10 +272,12 @@ public:
    * @param config The sink configuration.
    * @param file_event_notifier file event notifier
    * @param start_time start time
+   * @throws QuillError if the directory of the file cannot be listed. The sink finds the backups
+   * of previous runs there, and without them a rotation could overwrite one.
    */
-  RotatingSink(fs::path const& filename, RotatingFileSinkConfig const& config,
-               FileEventNotifier file_event_notifier = FileEventNotifier{},
-               std::chrono::system_clock::time_point start_time = std::chrono::system_clock::now())
+  QUILL_ATTRIBUTE_COLD RotatingSink(fs::path const& filename, RotatingFileSinkConfig const& config,
+                                    FileEventNotifier file_event_notifier = FileEventNotifier{},
+                                    std::chrono::system_clock::time_point start_time = std::chrono::system_clock::now())
     : base_type(filename, static_cast<FileSinkConfig const&>(config),
                 std::move(file_event_notifier), false, start_time),
       _config(config)
@@ -294,26 +294,21 @@ public:
     uint64_t const start_time_ns = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(start_time.time_since_epoch()).count());
 
-    bool const recovery_succeeded =
-      _clean_and_recover_files(this->_filename, _config.open_mode(), start_time_ns);
+    _clean_and_recover_files(this->_filename, _config.open_mode(), start_time_ns);
 
-    if (recovery_succeeded && (_config.rotation_frequency() != RotatingFileSinkConfig::RotationFrequency::Disabled))
+    if (_config.rotation_frequency() != RotatingFileSinkConfig::RotationFrequency::Disabled)
     {
       // Calculate next rotation time
       _next_rotation_time = _calculate_initial_rotation_tp(start_time_ns, config);
     }
 
     _open_file_timestamp = start_time_ns;
-
-    if (recovery_succeeded)
-    {
-      _created_files.emplace_front(this->_filename, 0, std::string{});
-    }
+    _created_files.emplace(_created_files.begin(), this->_filename, 0, std::string{});
 
     // Rotate an existing startup file before the initial open so mode='w' does not truncate it.
     bool const rotation_on_creation_requested =
       _config.rotation_on_creation() && !this->is_null() && (_get_file_size(this->_filename) > 0);
-    bool const can_rotate_on_creation = _rotation_enabled() && rotation_on_creation_requested &&
+    bool const can_rotate_on_creation = rotation_on_creation_requested &&
       ((_created_files.size() <= _config.max_backup_files()) || _config.overwrite_rolled_files());
 
     if (can_rotate_on_creation)
@@ -344,7 +339,7 @@ public:
    */
   QUILL_ATTRIBUTE_HOT void write_log(LogRecord const& record) override
   {
-    if (this->is_null() || !_rotation_enabled())
+    if (this->is_null())
     {
       base_type::write_log(record);
       return;
@@ -363,7 +358,7 @@ public:
    */
   QUILL_ATTRIBUTE_HOT void write_binary(BinaryRecord const& record) override
   {
-    if (this->is_null() || !_rotation_enabled())
+    if (this->is_null())
     {
       base_type::write_binary(record);
       return;
@@ -388,9 +383,6 @@ protected:
   }
 
 private:
-  /***/
-  QUILL_NODISCARD bool _rotation_enabled() const noexcept { return !_created_files.empty(); }
-
   /**
    * @return true if the open file has records when it has this size. What the sink wrote when it
    * created the file is not a record: its header, see FileSinkConfig::set_file_header(), and the
@@ -502,10 +494,29 @@ private:
       // reopen was attempted). Try to recover by reopening before doing anything else, so we
       // do not flush/fsync a null handle and re-enter this path again on the next write.
       _next_rotation_attempt = now + rotation_retry_interval;
-      this->open_file(this->_filename, _reopen_mode_after_failed_rotation(_config.open_mode()));
-      _next_rotation_attempt = {};
-      _open_file_timestamp = record_timestamp_ns;
+      if (!this->open_file(this->_filename, _reopen_mode_after_failed_rotation(_config.open_mode())))
+      {
+        // Without exceptions an open that fails returns. It is tried again after the interval
+        return false;
+      }
+
       this->_file_size = _get_file_size(this->_filename);
+
+      if (_retry_rotation_after_close_failure)
+      {
+        // Keep the original backup timestamp, and the rotation due even if the failed flush left
+        // the file below its size limit. The close can fail again, e.g. on a full disk, so the
+        // rotation is retried after the interval rather than for every record
+        this->_file_size =
+          std::max<uint64_t>(this->_file_size, _config.rotation_max_file_size() + uint64_t{1});
+        _retry_rotation_after_close_failure = false;
+      }
+      else
+      {
+        _next_rotation_attempt = {};
+        _open_file_timestamp = record_timestamp_ns;
+      }
+
       return false;
     }
 
@@ -530,37 +541,72 @@ private:
       }
     }
 
+    // The flush of the base sink, which can have records of its own to write to the file first
     QUILL_TRY { base_type::flush_sink(SinkFlushReason::Periodic); }
 #if !defined(QUILL_NO_EXCEPTIONS)
     QUILL_CATCH_ALL()
     {
-      // The write buffer keeps the records that cannot be written to the file, e.g. the file has
-      // reached the maximum size of a file or the disk is full, so every later flush would fail
-      // in the same way and the file would never be rotated. They are dropped from a file that
-      // holds records, as stdio dropped them: the next record then rotates the file, which gives
-      // the records that follow a new file and, when it removes the oldest backup, room
-      if (this->is_open() && _holds_records(_get_open_file_size()))
+      if (this->_sync_failed)
       {
-        this->_native_write_pos = 0;
-
-        // The file can end with a part of a record now. It counts as over its size limit, so
-        // that a size rotation stays due for the next record whatever its size, also one without
-        // bytes, as a time rotation does
-        this->_file_size =
-          std::max<uint64_t>(this->_file_size, _config.rotation_max_file_size() + uint64_t{1});
+        // A sync that fails, e.g. on a failing disk, fails again for the next record, so the
+        // rotation is retried after the interval. From the failure: a slow sync, e.g. on a
+        // network file system, would take up the interval otherwise
+        _next_rotation_attempt = std::chrono::steady_clock::now() + rotation_retry_interval;
       }
 
+      // The next record rotates the file
+      _drop_records_after_failed_flush();
       throw;
     }
 #endif
 
-    if (_config.fsync_enabled())
+    if (QUILL_UNLIKELY(this->_sync_failed))
     {
-      // The rotated file is closed next, so fsync it now regardless of minimum_fsync_interval
-      base_type::fsync_file(true);
+      // Without exceptions a sync that fails returns. The rotation is retried after the interval
+      _next_rotation_attempt = std::chrono::steady_clock::now() + rotation_retry_interval;
+      return false;
     }
 
-    if (!_holds_records(_get_open_file_size()))
+    if (QUILL_UNLIKELY(!this->is_open()))
+    {
+      // Without exceptions a flush that fails returns. One that found the file removed has
+      // closed it, and could not open it again when its directory is gone: there is no file to
+      // rotate, and the next record tries to open it
+      return false;
+    }
+
+    if (QUILL_UNLIKELY(this->_flush_failed) && !_drop_records_after_failed_flush())
+    {
+      // Without exceptions a flush that fails returns. The file holds no records, and its write
+      // buffer keeps the ones it did not take: the rotation stays due. A file that holds records
+      // is rotated now, without the ones it did not take
+      return false;
+    }
+
+    // The rotated file is closed next, so fsync it now regardless of minimum_fsync_interval. A
+    // sync that fails is retried after the interval, as above
+    if (_config.fsync_enabled())
+    {
+      bool synced{false};
+
+      QUILL_TRY { synced = base_type::fsync_file(true); }
+#if !defined(QUILL_NO_EXCEPTIONS)
+      QUILL_CATCH_ALL()
+      {
+        _next_rotation_attempt = std::chrono::steady_clock::now() + rotation_retry_interval;
+        throw;
+      }
+#endif
+
+      if (!synced)
+      {
+        _next_rotation_attempt = std::chrono::steady_clock::now() + rotation_retry_interval;
+        return false;
+      }
+    }
+
+    // The size is taken from the open file, which, unlike the path, needs no fsync to be current
+    if (!_holds_records(this->_opened_file_size(this->_opened_file())))
     {
       // Also check the file has more than its header to better deal with full disk. The file holds
       // no records yet, so date the next backup from now rather than from when it was opened.
@@ -568,12 +614,95 @@ private:
       return true;
     }
 
-    this->close_file();
+    // Only rotation should reopen this file. An idle flush would use the configured mode,
+    // which can truncate the active file after a failed close.
+    this->_write_occurred = false;
+    _retry_rotation_after_close_failure = true;
+
+    if (!this->close_file())
+    {
+      // Without exceptions a close that fails returns. The file lacks a part of what was written
+      // to it, e.g. what before_close wrote, so it does not take the place of a backup. The
+      // rotation stays due, and the next record opens the file again
+      return false;
+    }
+
+    _retry_rotation_after_close_failure = false;
     return _rotate_closed_file(record_timestamp_ns);
   }
 
-  /** @return false if a rename failed and the file was reopened without rotating */
-  bool _rotate_closed_file(uint64_t record_timestamp_ns)
+  /**
+   * The write buffer keeps the records that cannot be written to the file, e.g. the file has
+   * reached the maximum size of a file or the disk is full, so every later flush would fail in
+   * the same way and the file would never be rotated. They are dropped from a file that holds
+   * records, as stdio dropped them: rotating the file gives the records that follow a new file
+   * and, when it removes the oldest backup, room
+   * @return true if the file holds records. It is rotated then, without the ones it did not take
+   */
+  bool _drop_records_after_failed_flush() noexcept
+  {
+    if (!this->is_open() || !_holds_records(this->_opened_file_size(this->_opened_file())))
+    {
+      return false;
+    }
+
+    this->_native_write_pos = 0;
+
+    // The file can end with a part of a record now. It counts as over its size limit, so that a
+    // size rotation stays due for the next record whatever its size, also one without bytes, as
+    // a time rotation does
+    this->_file_size = std::max<uint64_t>(this->_file_size, _config.rotation_max_file_size() + uint64_t{1});
+
+    return true;
+  }
+
+  /**
+   * Opens the file of the sink after a rotation has closed it. Without exceptions an open that
+   * fails returns: the sink is left without a file, which _rotate_files() opens after the
+   * retry interval
+   * @return false if the file was not opened
+   */
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD bool _open_file_after_rotation(std::string const& open_mode)
+  {
+    if (this->open_file(this->_filename, open_mode))
+    {
+      return true;
+    }
+
+    _next_rotation_attempt = std::chrono::steady_clock::now() + rotation_retry_interval;
+    this->_file_size = 0;
+    return false;
+  }
+
+  /**
+   * Renames a file to the name that a rotation gives it. Every backup that the sink tracks has
+   * left that name by then, so a file that is there is one the sink does not know, e.g. the
+   * backup of a file name that was spelled in another case on a filesystem that ignores case.
+   * A rename would replace it, which set_overwrite_rolled_files(false) does not allow
+   * @return false if the file was not renamed
+   */
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD bool _rename_for_rotation(fs::path const& existing_file,
+                                                                 fs::path const& renamed_file)
+  {
+    if (!_config.overwrite_rolled_files())
+    {
+      // The status of the name itself: a link that leads nowhere is also a file that is there
+      std::error_code ec;
+
+      if (fs::exists(fs::symlink_status(renamed_file, ec)))
+      {
+        return false;
+      }
+    }
+
+    return rename_file(existing_file, renamed_file);
+  }
+
+  /**
+   * @return false if a rename failed and the file was reopened without rotating, or if the file
+   * could not be opened again, which is only returned without exceptions
+   */
+  QUILL_ATTRIBUTE_COLD bool _rotate_closed_file(uint64_t record_timestamp_ns)
   {
     bool rotation_succeeded = true;
 
@@ -607,37 +736,14 @@ private:
       {
         // The backups just tracked reach the backup limit, and rotating would remove the oldest of
         // them. Keep writing to the current file, as rotation does at the limit.
-        this->open_file(this->_filename, _reopen_mode_after_failed_rotation(_config.open_mode()));
+        if (!_open_file_after_rotation(_reopen_mode_after_failed_rotation(_config.open_mode())))
+        {
+          return false;
+        }
+
         this->_file_size = _get_file_size(this->_filename);
         return true;
       }
-    }
-
-    // A backup at the greatest index cannot take the next one: one more would name a file that
-    // the sink does not write, and the one after that wraps to the active file. It stays where it
-    // is, and so does the backup below it, which would be renamed over it, and so on down the run
-    // of backups that ends at the greatest index. They stay tracked, as the oldest backups.
-    bool const renames_every_backup =
-      _config.rotation_naming_scheme() == RotatingFileSinkConfig::RotationNamingScheme::Index;
-
-    auto const takes_next_index = [renames_every_backup, &datetime_suffix](FileInfo const& file_info)
-    { return renames_every_backup || (file_info.date_time == datetime_suffix); };
-
-    uint32_t first_kept_index = max_backup_index + 1u;
-
-    for (uint32_t index = max_backup_index; index > 0; --index)
-    {
-      bool const is_tracked =
-        std::any_of(_created_files.begin(), _created_files.end(),
-                    [&takes_next_index, index](FileInfo const& file_info)
-                    { return takes_next_index(file_info) && (file_info.index == index); });
-
-      if (!is_tracked)
-      {
-        break;
-      }
-
-      first_kept_index = index;
     }
 
     // We need to rotate the files and rename them with an index.
@@ -646,12 +752,6 @@ private:
 
     for (auto it = _created_files.rbegin(); it != _created_files.rend(); ++it)
     {
-      if (takes_next_index(*it) && (it->index >= first_kept_index))
-      {
-        // One of the backups that stay where they are
-        continue;
-      }
-
       // Create each existing filename on disk with the existing index.
       // when the index is 0 we want to rename the latest file
       fs::path existing_file;
@@ -670,7 +770,7 @@ private:
 
         renamed_file = _get_filename(it->base_filename, new_index, datetime_suffix);
 
-        if (!rename_file(existing_file, renamed_file))
+        if (!_rename_for_rotation(existing_file, renamed_file))
         {
           rotation_succeeded = false;
           break;
@@ -686,7 +786,7 @@ private:
 
         renamed_file = _get_filename(it->base_filename, new_index, datetime_suffix);
 
-        if (!rename_file(existing_file, renamed_file))
+        if (!_rename_for_rotation(existing_file, renamed_file))
         {
           rotation_succeeded = false;
           break;
@@ -730,23 +830,31 @@ private:
     }
 
     // add the current file back to the list with index 0
-    _created_files.emplace_front(this->_filename, 0, std::string{});
+    _created_files.emplace(_created_files.begin(), this->_filename, 0, std::string{});
 
     // Open file for logging. The new file holds what it was created with: its header, if one is
     // configured, and what after_open wrote
-    this->open_file(this->_filename, _config.open_mode());
+    if (!_open_file_after_rotation(_config.open_mode()))
+    {
+      return false;
+    }
+
     _open_file_timestamp = record_timestamp_ns;
     this->_file_size = this->_initial_file_size;
     return true;
   }
 
-  /***/
-  QUILL_NODISCARD bool _clean_and_recover_files(fs::path const& filename, std::string const& open_mode,
-                                                uint64_t today_timestamp_ns)
+  /**
+   * Removes or recovers the backups of previous runs, as the open mode asks for
+   * @throws QuillError if the directory of the file cannot be listed. Rotation without the
+   * backups that are in it could overwrite them
+   */
+  QUILL_ATTRIBUTE_COLD void _clean_and_recover_files(fs::path const& filename, std::string const& open_mode,
+                                                     uint64_t today_timestamp_ns)
   {
     // The normalized filename is absolute in practice, so resolving against the current working
     // directory only matters for relative paths. fs::current_path() can throw when the working
-    // directory has been deleted, so use the non-throwing overload and skip clean-up on failure.
+    // directory has been deleted, so use the non-throwing overload.
     fs::path parent_dir = filename.parent_path();
 
     if (parent_dir.is_relative())
@@ -756,7 +864,7 @@ private:
 
       if (current_path_ec)
       {
-        return false;
+        _throw_directory_not_listed(parent_dir, current_path_ec);
       }
     }
 
@@ -765,14 +873,14 @@ private:
       bool const parent_exists = fs::exists(parent_dir, ec);
       if (ec)
       {
-        return false;
+        _throw_directory_not_listed(parent_dir, ec);
       }
 
       if (!parent_exists)
       {
         // Directory does not exist yet; nothing to clean or recover.
         // open_file will create it later.
-        return true;
+        return;
       }
     }
 
@@ -783,8 +891,14 @@ private:
       {
         // DateAndTime backups of previous runs are kept. A run that started in the same second
         // produces the same names, which _track_backups_with_date_time() handles on rotation
-        return true;
+        return;
       }
+
+      // RotationNamingScheme::Date removes the backups that are named with the date of today
+      std::string const today_date =
+        (_config.rotation_naming_scheme() == RotatingFileSinkConfig::RotationNamingScheme::Date)
+        ? detail::format_datetime_string(today_timestamp_ns, _config.timezone(), "%Y%m%d")
+        : std::string{};
 
       // Collect paths first, then remove — deleting during directory_iterator
       // traversal is implementation-defined and can skip entries on some platforms.
@@ -810,9 +924,6 @@ private:
         }
         else if (_config.rotation_naming_scheme() == RotatingFileSinkConfig::RotationNamingScheme::Date)
         {
-          std::string const today_date =
-            detail::format_datetime_string(today_timestamp_ns, _config.timezone(), "%Y%m%d");
-
           if (parsed_file_info.date_time == today_date)
           {
             files_to_remove.push_back(entry.path());
@@ -822,9 +933,8 @@ private:
 
       if (dir_ec)
       {
-        // Never remove a partially enumerated set. Unknown files could then be overwritten by a
-        // later rotation, so disable rotation for this sink instance instead.
-        return false;
+        // Never remove a partially enumerated set
+        _throw_directory_not_listed(parent_dir, dir_ec);
       }
 
       for (auto const& file_path : files_to_remove)
@@ -836,7 +946,7 @@ private:
     {
       // we need to recover the rotated files of the previous runs, so that rotation continues
       // with the correct index and max_backup_files also counts files already on disk
-      std::deque<FileInfo> recovered_files;
+      std::vector<FileInfo> recovered_files;
       std::error_code dir_ec;
       for (fs::directory_iterator dir_it{parent_dir, dir_ec}, dir_end;
            !dir_ec && (dir_it != dir_end); dir_it.increment(dir_ec))
@@ -859,13 +969,13 @@ private:
           continue;
         }
 
-        recovered_files.emplace_front(filename, parsed_file_info.index, parsed_file_info.date_time);
+        recovered_files.emplace_back(filename, parsed_file_info.index, parsed_file_info.date_time);
       }
 
       if (dir_ec)
       {
         // A partial view cannot safely drive index rotation or retention pruning.
-        return false;
+        _throw_directory_not_listed(parent_dir, dir_ec);
       }
 
       // sort the recovered files with the newest first; within the same date_time suffix a
@@ -894,29 +1004,23 @@ private:
 
       _created_files = std::move(recovered_files);
     }
-
-    return true;
   }
 
-  /** Size of the open file from its handle, which, unlike the path, needs no fsync to be current. */
-  QUILL_NODISCARD uint64_t _get_open_file_size() const noexcept
+  /***/
+  QUILL_ATTRIBUTE_COLD static void _throw_directory_not_listed(fs::path const& directory,
+                                                               std::error_code const& ec)
   {
-#if defined(_WIN32)
-    LARGE_INTEGER size{};
-    return ::GetFileSizeEx(this->_native_file_handle, &size) ? static_cast<uint64_t>(size.QuadPart) : 0;
-#else
-    struct stat file_stat
-    {
-    };
-    return (::fstat(fileno(this->_file), &file_stat) == 0) ? static_cast<uint64_t>(file_stat.st_size) : 0;
-#endif
+    QUILL_THROW(
+      QuillError{"Cannot list the directory of the rotating sink, where the backups of "
+                 "previous runs are, path: " +
+                 detail::file_sink_path_string(directory) + " error: " + ec.message()});
   }
 
   /**
    * Forgets backups that were removed or compressed outside Quill
    * @param date_time when not nullptr, only the backups named with this date and time are checked
    */
-  void _forget_missing_backups(std::string const* date_time = nullptr)
+  QUILL_ATTRIBUTE_COLD void _forget_missing_backups(std::string const* date_time = nullptr)
   {
     _created_files.erase(
       std::remove_if(_created_files.begin(), _created_files.end(),
@@ -957,8 +1061,12 @@ private:
 
   using NativeFilenameView = std::basic_string_view<fs::path::value_type>;
 
-  /** The greatest index of a backup, so that the index of a rotated backup never wraps to zero */
-  static constexpr uint32_t max_backup_index{(std::numeric_limits<uint32_t>::max)() - 1u};
+  /**
+   * The greatest index of a backup that is recovered from an earlier run. Each rotation adds one
+   * to the index of a backup, and from half of the range it cannot wrap to zero, which names the
+   * active file.
+   */
+  static constexpr uint32_t max_backup_index{(std::numeric_limits<uint32_t>::max)() / 2u};
 
   // Date suffixes contain only validated ASCII digits and an optional underscore.
   static void _assign_date_suffix(std::string& result, NativeFilenameView suffix)
@@ -1009,123 +1117,16 @@ private:
     return _parse_uint32(value, parsed_value) && (parsed_value <= max_backup_index);
   }
 
-  /**
-   * False when two filenames cannot name the same file: both are ASCII and differ other than by
-   * case. Names with non-ASCII characters may differ by Unicode normalization, so they pass.
-   */
-  QUILL_NODISCARD static bool _may_be_filename_alias(fs::path::string_type const& lhs,
-                                                     fs::path::string_type const& rhs) noexcept
-  {
-    auto const is_ascii = [](fs::path::string_type const& name)
-    {
-      for (auto const c : name)
-      {
-        if ((static_cast<uint32_t>(c) & ~0x7Fu) != 0)
-        {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    if (!is_ascii(lhs) || !is_ascii(rhs))
-    {
-      return true;
-    }
-
-    if (lhs.size() != rhs.size())
-    {
-      return false;
-    }
-
-    for (size_t i = 0; i < lhs.size(); ++i)
-    {
-      auto const to_lower = [](uint32_t c)
-      { return ((c >= 'A') && (c <= 'Z')) ? (c + ('a' - 'A')) : c; };
-      if (to_lower(static_cast<uint32_t>(lhs[i])) != to_lower(static_cast<uint32_t>(rhs[i])))
-      {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  QUILL_NODISCARD bool _try_parse_rotated_file(fs::path const& base_filename, fs::path const& candidate_filename,
-                                               ParsedRotatedFileInfo& parsed_file_info) const
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD bool _try_parse_rotated_file(fs::path const& base_filename,
+                                                                    fs::path const& candidate_filename,
+                                                                    ParsedRotatedFileInfo& parsed_file_info) const
   {
     fs::path::string_type const base_extension = base_filename.extension().native();
     fs::path::string_type const base_stem = base_filename.stem().native();
-    fs::path::string_type candidate_name = candidate_filename.filename().native();
+    fs::path::string_type const candidate_name = candidate_filename.filename().native();
 
-    // Match "<stem>.<suffix><extension>", e.g. "app.1.log". The index/date is parsed below.
-    // Require a non-empty suffix before indexing the separator or comparing the extension.
-    bool const has_room_for_suffix = candidate_name.size() > base_stem.size() + base_extension.size() + 1u;
-    bool exact_name_match{false};
-    if (has_room_for_suffix)
-    {
-      bool const stem_matches = candidate_name.compare(0, base_stem.size(), base_stem) == 0;
-      bool const separator_matches = candidate_name[base_stem.size()] == '.';
-      bool const extension_matches = base_extension.empty() ||
-        (candidate_name.compare(candidate_name.size() - base_extension.size(),
-                                base_extension.size(), base_extension) == 0);
-
-      exact_name_match = stem_matches && separator_matches && extension_matches;
-    }
-
-    if (!exact_name_match)
-    {
-      // Let the filesystem resolve case/normalization aliases. Do not mistake an unrelated
-      // symlink to a backup for another backup, or collapse distinct hard-link names.
-      // A directory can hold many unrelated files, so test the cheap condition first: the name
-      // spelled with the base stem must exist. Only then compare inodes and canonical paths.
-      fs::path::string_type const candidate_stem_and_suffix =
-        base_extension.empty() ? candidate_name : candidate_filename.stem().native();
-      bool candidate_is_regular_file{false};
-      bool candidate_checked{false};
-
-      for (size_t separator = candidate_stem_and_suffix.find('.'); separator != fs::path::string_type::npos;
-           separator = candidate_stem_and_suffix.find('.', separator + 1u))
-      {
-        fs::path const alias = base_filename.parent_path() /
-          (base_stem + candidate_stem_and_suffix.substr(separator) + base_extension);
-
-        // Aliases differ only by case or Unicode normalization, so ASCII names must match
-        // case-insensitively. This skips unrelated files without touching the filesystem.
-        if (!_may_be_filename_alias(candidate_name, alias.filename().native()))
-        {
-          continue;
-        }
-
-        std::error_code ec;
-        fs::file_status const alias_status = fs::symlink_status(alias, ec);
-        if (ec || (alias_status.type() != fs::file_type::regular))
-        {
-          continue;
-        }
-
-        if (!candidate_checked)
-        {
-          candidate_checked = true;
-          fs::file_status const status = fs::symlink_status(candidate_filename, ec);
-          candidate_is_regular_file = !ec && (status.type() == fs::file_type::regular);
-        }
-
-        if (!candidate_is_regular_file || !fs::equivalent(candidate_filename, alias, ec) || ec)
-        {
-          continue;
-        }
-
-        // Same inode: an alias spelling of the same name, unless it is another hard link
-        fs::path const canonical_candidate = detail::get_canonical_path(candidate_filename);
-        if (!canonical_candidate.empty() && (detail::get_canonical_path(alias) == canonical_candidate))
-        {
-          candidate_name = alias.filename().native();
-          break;
-        }
-      }
-    }
-
+    // Match "<stem>.<suffix><extension>", e.g. "app.1.log", spelled as the sink writes it. The
+    // index/date is parsed below.
     NativeFilenameView candidate_stem{candidate_name};
 
     if (!base_extension.empty())
@@ -1194,7 +1195,8 @@ private:
         return true;
       }
 
-      if (suffix.find('.', separator_pos + 1) != NativeFilenameView::npos)
+      // An extensionless base filename puts the index first, parsed above
+      if (base_extension.empty() || (suffix.find('.', separator_pos + 1) != NativeFilenameView::npos))
       {
         return false;
       }
@@ -1245,7 +1247,8 @@ private:
         return true;
       }
 
-      if (suffix.find('.', separator_pos + 1) != NativeFilenameView::npos)
+      // An extensionless base filename puts the index first, parsed above
+      if (base_extension.empty() || (suffix.find('.', separator_pos + 1) != NativeFilenameView::npos))
       {
         return false;
       }
@@ -1362,8 +1365,8 @@ private:
   }
 
   /***/
-  QUILL_NODISCARD static uint64_t _calculate_next_daily_rotation_tp(time_t reference_time,
-                                                                    RotatingFileSinkConfig const& config)
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD static uint64_t _calculate_next_daily_rotation_tp(
+    time_t reference_time, RotatingFileSinkConfig const& config)
   {
     tm date;
 
@@ -1386,7 +1389,7 @@ private:
       {
         // Let mktime resolve the correct DST state for the configured wall-clock time.
         rotation_time_tm.tm_isdst = -1;
-        return std::mktime(&rotation_time_tm);
+        return detail::mktime(&rotation_time_tm);
       }
 
       return detail::timegm(&rotation_time_tm);
@@ -1408,7 +1411,8 @@ private:
   }
 
   /***/
-  static uint64_t _calculate_initial_rotation_tp(uint64_t start_time_ns, RotatingFileSinkConfig const& config)
+  QUILL_ATTRIBUTE_COLD static uint64_t _calculate_initial_rotation_tp(uint64_t start_time_ns,
+                                                                      RotatingFileSinkConfig const& config)
   {
     time_t const time_now = _timestamp_ns_to_time_t(start_time_ns);
     tm date;
@@ -1446,7 +1450,7 @@ private:
 
     // convert back to timestamp
     time_t const rotation_time =
-      (config.timezone() == Timezone::GmtTime) ? detail::timegm(&date) : std::mktime(&date);
+      (config.timezone() == Timezone::GmtTime) ? detail::timegm(&date) : detail::mktime(&date);
 
     auto const interval_seconds =
       (config.rotation_frequency() == RotatingFileSinkConfig::RotationFrequency::Minutely)
@@ -1463,8 +1467,9 @@ private:
   }
 
   /***/
-  static uint64_t _calculate_rotation_tp(uint64_t previous_rotation_tp, uint64_t record_timestamp_ns,
-                                         RotatingFileSinkConfig const& config)
+  QUILL_ATTRIBUTE_COLD static uint64_t _calculate_rotation_tp(uint64_t previous_rotation_tp,
+                                                              uint64_t record_timestamp_ns,
+                                                              RotatingFileSinkConfig const& config)
   {
     if ((config.rotation_frequency() == RotatingFileSinkConfig::RotationFrequency::Minutely) ||
         (config.rotation_frequency() == RotatingFileSinkConfig::RotationFrequency::Hourly))
@@ -1506,7 +1511,7 @@ private:
    * them to a greater index like the sink's own backups instead of renaming over them, so index 0
    * stays the newest backup, as append-mode recovery and backup retention expect.
    */
-  void _track_backups_with_date_time(std::string const& date_time)
+  QUILL_ATTRIBUTE_COLD void _track_backups_with_date_time(std::string const& date_time)
   {
     for (uint32_t index = 0;; ++index)
     {
@@ -1587,10 +1592,15 @@ protected:
 
   std::chrono::steady_clock::time_point _next_rotation_attempt{}; /**< Earliest retry after a failed rotation */
   std::chrono::steady_clock::time_point _next_backup_limit_check{}; /**< Earliest recheck at the backup limit */
-  std::deque<FileInfo> _created_files; /**< The files this sink created or recovered on startup */
-  uint64_t _next_rotation_time{0};     /**< The next rotation time point */
-  uint64_t _open_file_timestamp{0};    /**< The timestamp of the currently open file */
+  /**
+   * The files this sink created or recovered on startup, newest first. A std::vector, not a
+   * std::deque that compiles much more code: it only changes on a rotation or a recovery
+   */
+  std::vector<FileInfo> _created_files;
+  uint64_t _next_rotation_time{0};  /**< The next rotation time point */
+  uint64_t _open_file_timestamp{0}; /**< The timestamp of the currently open file */
   RotatingFileSinkConfig _config;
+  bool _retry_rotation_after_close_failure{false};
 };
 
 QUILL_END_EXPORT

@@ -210,6 +210,22 @@ public:
   }
 
   /**
+   * @brief Retrieves the existing file sink of the specified path.
+   *
+   * Use this overload for a path that a std::string sink name cannot spell, as with
+   * create_or_get_sink(). It finds the sink of the file whichever overload created it.
+   *
+   * @param file_path The path of the file.
+   * @return std::shared_ptr<Sink> A shared pointer to the retrieved sink.
+   * @throws QuillError if the file has no sink.
+   */
+  template <typename TPath, std::enable_if_t<std::is_same_v<TPath, fs::path>, int> = 0>
+  QUILL_NODISCARD static std::shared_ptr<Sink> get_sink(TPath const& file_path)
+  {
+    return detail::SinkManager::instance().get_file_sink(file_path);
+  }
+
+  /**
    * @brief Registers a new runtime metric and returns owned metadata for it.
    *
    * The MetricManager owns the returned MetricMetadata for the process lifetime, so the returned
@@ -333,8 +349,8 @@ public:
    * @note If a logger with the specified name already exists, the existing logger is returned
    *       and the provided sinks, pattern, and clock configuration are ignored.
    * @note Recreating a logger with the same name while a previous logger is still pending
-   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() when you
-   *       need synchronous removal before recreating a logger.
+   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() while the
+   *       backend runs when you need synchronous removal before recreating a logger.
    *
    * @throws QuillError if TFrontendOptions differ from the FrontendOptions of existing queues or
    * loggers
@@ -363,8 +379,8 @@ public:
    * @note If a logger with the specified name already exists, the existing logger is returned
    *       and the provided sinks, pattern, and clock configuration are ignored.
    * @note Recreating a logger with the same name while a previous logger is still pending
-   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() when you
-   *       need synchronous removal before recreating a logger.
+   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() while the
+   *       backend runs when you need synchronous removal before recreating a logger.
    * @throws QuillError if TFrontendOptions differ from the FrontendOptions of existing queues or
    * loggers
    * @return Logger* A pointer to the created or retrieved logger.
@@ -389,8 +405,8 @@ public:
    * @note If a logger with the specified name already exists, the existing logger is returned
    *       and the provided sinks, pattern, and clock configuration are ignored.
    * @note Recreating a logger with the same name while a previous logger is still pending
-   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() when you
-   *       need synchronous removal before recreating a logger.
+   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() while the
+   *       backend runs when you need synchronous removal before recreating a logger.
    * @throws QuillError if TFrontendOptions differ from the FrontendOptions of existing queues or
    * loggers
    * @return Logger* A pointer to the created or retrieved logger.
@@ -415,8 +431,8 @@ public:
    * @param source_logger The logger from which to copy the configuration options.
    * @note The source must use the same FrontendOptions. Its clock object is shared, not copied.
    * @note Recreating a logger with the same name while a previous logger is still pending
-   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() when you
-   *       need synchronous removal before recreating a logger.
+   *       asynchronous removal will throw `QuillError`. Use remove_logger_blocking() while the
+   *       backend runs when you need synchronous removal before recreating a logger.
    * @throws QuillError if TFrontendOptions differ from the FrontendOptions of existing queues or
    * loggers
    * @return A pointer to the logger instance, either newly created or retrieved.
@@ -472,13 +488,21 @@ public:
    * However, no other threads should be using the logger after the call to this function.
    *
    * @note This function is thread-safe. However, removing the same logger (`logger_t*`) from multiple threads is not allowed. You must ensure that remove_logger_blocking is only called by a single thread for a given logger.
-   * @note This function should only be called when the backend worker is running after Backend::start(...).
+   * @note When no backend worker is running, before Backend::start(...), after Backend::stop(), or
+   * in a DLL or shared library with its own copy of Quill (see QUILL_DLL_EXPORT), the logger is
+   * marked for removal and the function returns without waiting. A backend started later removes
+   * it; until then, creating a logger with its name throws. A call that has queued its request, or
+   * waits for space in a full blocking queue, when the backend stops keeps waiting for a backend.
    * @note This function must not be called from backend-thread callbacks because it waits for the backend worker.
+   * @note The logger is removed eventually, also while other threads keep logging through other
+   * loggers, as long as the timestamps of their records advance: the backend removes it when it
+   * has processed the records that were queued or cached by the time it noticed the removal.
+   * Records that were logged after the call can be among them, and are then written first.
    * @warning After calling this function, no thread should use this logger.
    *
    * @param logger A pointer to the logger to remove.
-   * @param sleep_duration_ns The duration in nanoseconds to sleep between retries, after a few
-   * yields. A sleep cannot be shorter than the OS timer granularity. 0 always yields.
+   * @param sleep_duration_ns The requested sleep in nanoseconds between retries after the initial
+   * yields. On Windows the sleep duration is rounded up to whole milliseconds. 0 always yields.
    */
   static void remove_logger_blocking(logger_t* logger, uint32_t sleep_duration_ns = 100)
   {
@@ -499,6 +523,14 @@ public:
     std::atomic<bool> logger_removal_complete{false};
     std::atomic<bool>* logger_removal_complete_ptr = &logger_removal_complete;
 
+    if (QUILL_UNLIKELY(!detail::LoggerBase::is_backend_running()))
+    {
+      // No backend would process the request: mark the logger as remove_logger() does, and a
+      // backend started later removes it
+      detail::LoggerManager::instance().remove_logger(logger);
+      return;
+    }
+
     // We do not want to drop the message if a dropping queue is used
     uint32_t attempt{0};
     while (!logger->log_statement(&macro_metadata, reinterpret_cast<uintptr_t>(logger_removal_complete_ptr),
@@ -512,12 +544,22 @@ public:
         }
       }
 
+      if (QUILL_UNLIKELY(!detail::LoggerBase::is_backend_running()))
+      {
+        // A full dropping queue that no backend would drain: only mark the logger. A blocking
+        // queue waits for space in log_statement() instead, as for any log record
+        detail::LoggerManager::instance().remove_logger(logger);
+        return;
+      }
+
       detail::backoff_wait(attempt, sleep_duration_ns);
     }
 
     detail::LoggerManager::instance().remove_logger(logger);
 
-    // The caller thread keeps checking the flag until the logger is removed
+    // The caller thread keeps checking the flag until the logger is removed. The queued request
+    // holds the address of logger_removal_complete, so this waits even if the backend stops
+    // meanwhile: a backend started later processes the request.
     attempt = 0;
     while (!logger_removal_complete.load())
     {
@@ -567,8 +609,9 @@ public:
    * std::vector<logger_t*> return value of get_all_loggers.
    *
    * @return A pointer to the first valid logger, or nullptr if no valid logger is found.
+   * @throws QuillError if the logger was created with other FrontendOptions
    */
-  QUILL_NODISCARD static logger_t* get_valid_logger() noexcept
+  QUILL_NODISCARD static logger_t* get_valid_logger()
   {
     detail::LoggerBase* logger = detail::LoggerManager::instance().get_valid_logger();
     return logger ? _cast_to_logger(logger) : nullptr;

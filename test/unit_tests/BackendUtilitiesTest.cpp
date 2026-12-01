@@ -31,7 +31,39 @@ TEST_CASE("backend_options_is_an_aggregate")
 
   quill::BackendOptions const options{"custom_backend"};
   REQUIRE_EQ(options.thread_name, "custom_backend");
-  REQUIRE_EQ(options.sleep_duration, std::chrono::microseconds{100});
+  // The members after the one given keep their defaults
+#if defined(__ANDROID__)
+  REQUIRE_EQ(options.sleep_duration, std::chrono::milliseconds{10});
+#else
+  REQUIRE_EQ(options.sleep_duration, std::chrono::microseconds{500});
+#endif
+}
+
+TEST_CASE("backend_options_spin_wait_duration_defaults_to_10us")
+{
+  quill::BackendOptions const options;
+  REQUIRE_EQ(options.spin_wait_duration, std::chrono::microseconds{10});
+}
+
+TEST_CASE("validate_options_rejects_a_spin_wait_duration_outside_0_to_1ms")
+{
+#if defined(QUILL_NO_EXCEPTIONS)
+  return;
+#else
+  quill::BackendOptions options;
+
+  options.spin_wait_duration = std::chrono::nanoseconds{-1};
+  REQUIRE_THROWS_AS(BackendWorker::validate_options(options), quill::QuillError);
+
+  options.spin_wait_duration = std::chrono::microseconds{1001};
+  REQUIRE_THROWS_AS(BackendWorker::validate_options(options), quill::QuillError);
+
+  options.spin_wait_duration = std::chrono::nanoseconds{0};
+  REQUIRE_NOTHROW(BackendWorker::validate_options(options));
+
+  options.spin_wait_duration = std::chrono::milliseconds{1};
+  REQUIRE_NOTHROW(BackendWorker::validate_options(options));
+#endif
 }
 
 TEST_CASE("version_macros_match_version_constants")
@@ -185,7 +217,7 @@ TEST_CASE("set_cpu_affinity_accepts_current_cpu_and_rejects_invalid_cpu")
 
 TEST_CASE("set_thread_name_validates_length")
 {
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(QUILL_NO_THREAD_NAME_SUPPORT)
   set_thread_name("quill-test");
 
   char current_name[16]{};
@@ -195,6 +227,20 @@ TEST_CASE("set_thread_name_validates_length")
   set_thread_name("quill-thread-name-too-long");
   REQUIRE_EQ(::pthread_getname_np(::pthread_self(), current_name, sizeof(current_name)), 0);
   REQUIRE_EQ(std::string{current_name}, "quill-thread-na");
+#else
+  return;
+#endif
+}
+
+TEST_CASE("set_thread_name_keeps_percent_characters")
+{
+#if ((defined(__linux__) && !defined(__ANDROID__)) || defined(__NetBSD__)) && !defined(QUILL_NO_THREAD_NAME_SUPPORT)
+  // NetBSD sets the name from a printf format, which the name must not be taken for
+  set_thread_name("quill-%s-%d");
+
+  char current_name[32]{};
+  REQUIRE_EQ(::pthread_getname_np(::pthread_self(), current_name, sizeof(current_name)), 0);
+  REQUIRE_EQ(std::string{current_name}, "quill-%s-%d");
 #else
   return;
 #endif
@@ -267,6 +313,13 @@ TEST_CASE("get_thread_name_returns_names_longer_than_15_characters")
   set_thread_name(long_thread_name.data());
 
   REQUIRE_EQ(get_thread_name(), long_thread_name);
+
+  // A name that macOS has no room for is truncated, as it is on the other platforms, and not
+  // rejected
+  std::string const too_long_thread_name(100, 'q');
+  set_thread_name(too_long_thread_name.data());
+
+  REQUIRE_EQ(get_thread_name(), std::string(63, 'q'));
 #else
   return;
 #endif

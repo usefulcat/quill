@@ -9,7 +9,7 @@ option(QUILL_NO_EXCEPTIONS "Enable this option to build without exception handli
 
 option(QUILL_NO_THREAD_NAME_SUPPORT "Enable this option to disable features that require thread name retrieval, ensuring compatibility with older Windows versions (e.g., Windows Server 2012/2016) and Android." OFF)
 
-option(QUILL_USE_SEQUENTIAL_THREAD_ID "Enable this option to use a sequential counter for thread IDs instead of OS-assigned thread IDs. Requires defining QUILL_DEFINE_SEQUENTIAL_THREAD_ID (from quill/Utility.h) in exactly one translation unit." OFF)
+option(QUILL_USE_SEQUENTIAL_THREAD_ID "Enable this option to use a sequential counter for thread IDs instead of OS-assigned thread IDs. Requires defining QUILL_DEFINE_SEQUENTIAL_THREAD_ID (from quill/Utility.h) in exactly one translation unit, except with the C++20 module, which defines it." OFF)
 
 option(QUILL_DISABLE_NON_PREFIXED_MACROS "Enable this option to disable non-prefixed `LOG_*` macros, keeping only the `QUILL_LOG_*` macros to avoid conflicts with other logging libraries." OFF)
 
@@ -85,8 +85,9 @@ endif ()
 # Compiler config
 #---------------------------------------------------------------------------------------
 if (NOT CMAKE_CXX_STANDARD)
-    # If CMAKE_CXX_STANDARD is not set, configure it to 17 by default
-    set(CMAKE_CXX_STANDARD 17)
+    # If CMAKE_CXX_STANDARD is not set, build Quill's own targets as C++20. C++17 is still supported:
+    # set CMAKE_CXX_STANDARD to 17 to use it
+    set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
 elseif (CMAKE_CXX_STANDARD LESS 17)
     # If CMAKE_CXX_STANDARD is set but less than 17, issue a fatal error
@@ -156,9 +157,10 @@ if (QUILL_NO_EXCEPTIONS AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 endif ()
 
-# address sanitizer flags
+# address and undefined behaviour sanitizer flags. A finding of either ends the program with an
+# error: the undefined behaviour sanitizer reports and carries on by default, which a test passes
 if (QUILL_SANITIZE_ADDRESS)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=address,undefined -fno-omit-frame-pointer -g")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g")
 endif ()
 
 # thread sanitizer flags
@@ -208,6 +210,7 @@ set(HEADER_FILES
         include/quill/backend/BackendWorker.h
         include/quill/backend/BackendWorkerLock.h
         include/quill/backend/BacktraceStorage.h
+        include/quill/backend/FrontendDefinitions.h
         include/quill/backend/ManualBackendWorker.h
         include/quill/backend/MessageArena.h
         include/quill/backend/NamedArgsFormat.h

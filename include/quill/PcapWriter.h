@@ -20,12 +20,14 @@
 #ifndef QUILL_MODULE
   #include <cstddef>
   #include <cstdint>
+  #include <cstdio>
   #include <cstring>
   #include <fstream>
   #include <memory>
   #include <string>
   #include <string_view>
   #include <system_error>
+  #include <type_traits>
 #endif
 
 QUILL_BEGIN_NAMESPACE
@@ -119,6 +121,9 @@ QUILL_BEGIN_EXPORT
  *
  * The files have timestamps in nanoseconds, and their fields are in the byte order of the machine.
  *
+ * With FileSinkConfig::set_write_buffer_size(0), the `FILE*` of the file is unbuffered on POSIX,
+ * so that the rest of a packet that a failed write cuts short is written before the next one.
+ *
  * Call close() before Backend::stop() when deterministic logger removal and file closure
  * are required. The destructor performs best-effort asynchronous cleanup and does not block.
  * A file whose sink is shared, e.g. by writers that are given the same file name, is closed when
@@ -162,7 +167,8 @@ public:
    *
    * @throws QuillError if the snapshot length is 0, if the sink would append to a file that is
    * not a capture with the same byte order, timestamp precision, snapshot length and link type,
-   * or if the file already has a sink that does not write the pcap file header of this writer.
+   * or if the file already has a sink that does not write the pcap file header of this writer or
+   * that has a binary record framing.
    * The sink checks every file that it opens later in the same way, e.g. after the file was
    * removed, and stays closed for a file that fails the check. Writers that are given the same
    * file name share its sink, as the other writers do.
@@ -191,6 +197,32 @@ public:
                  uint32_t link_type = link_type_ethernet, uint32_t snapshot_length = default_snapshot_length,
                  clock_source_t clock = ClockSource::tsc())
     : _writer(filename, _create_sink<RotatingFileSink>(filename, sink_config, link_type, snapshot_length), clock),
+      _snapshot_length(snapshot_length)
+  {
+  }
+
+  /**
+   * The two constructors above for a file that is given by path. Use them for a path that a
+   * std::string cannot spell: on Windows a std::string name is decoded with the active code
+   * page, while a path built from a wide string keeps every character.
+   */
+  template <typename TPath, std::enable_if_t<std::is_same_v<TPath, fs::path>, int> = 0>
+  explicit PcapWriterImpl(TPath const& filename, FileSinkConfig const& sink_config = FileSinkConfig{},
+                          uint32_t link_type = link_type_ethernet, uint32_t snapshot_length = default_snapshot_length,
+                          clock_source_t clock = ClockSource::tsc())
+    : _writer(detail::file_sink_name_string(filename),
+              _create_sink<FileSink>(filename, sink_config, link_type, snapshot_length), clock),
+      _snapshot_length(snapshot_length)
+  {
+  }
+
+  /***/
+  template <typename TPath, std::enable_if_t<std::is_same_v<TPath, fs::path>, int> = 0>
+  PcapWriterImpl(TPath const& filename, RotatingFileSinkConfig const& sink_config,
+                 uint32_t link_type = link_type_ethernet, uint32_t snapshot_length = default_snapshot_length,
+                 clock_source_t clock = ClockSource::tsc())
+    : _writer(detail::file_sink_name_string(filename),
+              _create_sink<RotatingFileSink>(filename, sink_config, link_type, snapshot_length), clock),
       _snapshot_length(snapshot_length)
   {
   }
@@ -268,7 +300,10 @@ public:
   void close() { _writer.close(); }
 
   /**
-   * @brief Blocks the caller thread until the packets written so far are flushed to the file.
+   * @brief Blocks the calling thread until the packets it has written so far are flushed to the
+   * file.
+   * @note Without a running backend it returns at once, and the packets stay queued until a
+   * backend runs.
    */
   void flush() { _writer.flush(); }
 
@@ -279,13 +314,14 @@ private:
    * of every file, and checks that the packets of this writer can follow what is in a file that
    * it opens.
    */
-  template <typename TFileSink, typename TSinkConfig>
-  QUILL_NODISCARD static std::shared_ptr<Sink> _create_sink(std::string const& filename, TSinkConfig sink_config,
+  template <typename TFileSink, typename TFilename, typename TSinkConfig>
+  QUILL_NODISCARD static std::shared_ptr<Sink> _create_sink(TFilename const& filename, TSinkConfig sink_config,
                                                             uint32_t link_type, uint32_t snapshot_length)
   {
     if (snapshot_length == 0)
     {
-      QUILL_THROW(QuillError{"The snapshot length of a pcap file must be greater than 0: " + filename});
+      QUILL_THROW(QuillError{"The snapshot length of a pcap file must be greater than 0: " +
+                             detail::file_sink_name_string(filename)});
     }
 
     detail::PcapFileHeader file_header;
@@ -301,17 +337,39 @@ private:
     // The sink checks each file that it opens, with the file as it was opened: the path can have
     // another capture by the time the sink opens it again, e.g. after the file was removed
     FileEventNotifier file_event_notifier;
+
+#if defined(_WIN32)
     file_event_notifier.after_open = [file_header](fs::path const& file_path, FileEventNotifierHandle)
     { detail::check_pcap_file_for_append(file_path, file_header); };
+#else
+    // Without the write buffer the packets go through the FILE*. Unbuffered, it takes only what
+    // reaches the file, so that the rest of a packet that a write cuts short is kept for the next
+    // flush, as with a binary record framing
+    bool const is_unbuffered = (sink_config.write_buffer_size() == 0);
+
+    file_event_notifier.after_open =
+      [file_header, is_unbuffered](fs::path const& file_path, FileEventNotifierHandle file)
+    {
+      if (is_unbuffered)
+      {
+        std::setvbuf(file, nullptr, _IONBF, 0);
+      }
+
+      detail::check_pcap_file_for_append(file_path, file_header);
+    };
+#endif
 
     std::shared_ptr<TFileSink> sink =
       frontend_t::template create_or_get_sink<TFileSink>(filename, sink_config, file_event_notifier);
 
     // A sink that exists for the file keeps the configuration that it was created with
-    if (sink->config().file_header() != sink_config.file_header())
+    if ((sink->config().file_header() != sink_config.file_header()) ||
+        (sink->config().binary_record_framing() != sink_config.binary_record_framing()))
     {
       QUILL_THROW(QuillError{
-        "The file already has a sink that does not write the pcap file header of this writer: " + filename});
+        "The file already has a sink that does not write the pcap file header of this writer, or "
+        "that frames its records: " +
+        detail::file_sink_name_string(filename)});
     }
 
     return sink;

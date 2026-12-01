@@ -62,6 +62,25 @@ QUILL_BEGIN_NAMESPACE
 namespace detail
 {
 /**
+ * Hints the CPU that the thread is in a spin-wait loop. On x86 the pause instruction also stops
+ * the loop from issuing loads faster than the memory subsystem can serve them
+ */
+QUILL_ATTRIBUTE_HOT inline void cpu_pause() noexcept
+{
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) &&                                                 \
+  (defined(__aarch64__) || (defined(__ARM_ARCH) && (__ARM_ARCH >= 7)))
+  // ARMv6 and older have no yield instruction
+  __asm__ __volatile__("yield");
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM))
+  YieldProcessor();
+#endif
+}
+
+/**
  * Asks the CPU to start loading the cache line of `address`. It is only a hint: it does not
  * fault, and compiles to nothing where the compiler has no such instruction.
  */
@@ -249,8 +268,13 @@ QUILL_ATTRIBUTE_COLD inline void set_thread_name(char const* name)
     QUILL_THROW(QuillError{"Failed to set thread name"});
   }
 #elif defined(__APPLE__)
-  // Apple
-  auto const res = pthread_setname_np(name);
+  // macOS keeps 63 bytes of a thread name and rejects a longer one, where Linux and the BSDs are
+  // given the first 15 bytes below
+  char truncated_name[64];
+  std::strncpy(truncated_name, name, 63);
+  truncated_name[63] = '\0';
+
+  auto const res = pthread_setname_np(truncated_name);
   if (res != 0)
   {
     QUILL_THROW(QuillError{std::string{"Failed to set thread name - error: " + std::to_string(res) +
@@ -265,7 +289,8 @@ QUILL_ATTRIBUTE_COLD inline void set_thread_name(char const* name)
   #if defined(__OpenBSD__) || defined(__FreeBSD__)
   pthread_set_name_np(pthread_self(), truncated_name);
   #elif defined(__NetBSD__)
-  auto const res = pthread_setname_np(pthread_self(), truncated_name, nullptr);
+  // NetBSD takes a printf format and its argument
+  auto const res = pthread_setname_np(pthread_self(), "%s", truncated_name);
 
   if (res != 0)
   {

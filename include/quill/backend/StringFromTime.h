@@ -61,10 +61,14 @@ public:
     _timestamp_format = std::move(timestamp_format);
     _time_zone = timezone;
 
+#if defined(__MINGW32__) && !defined(_UCRT)
+    // msvcrt.dll, the C runtime before the Universal one, has no %r
+    _replace_unescaped_modifier(_timestamp_format, "%r", "%I:%M:%S %p");
+#endif
+
     std::string uncached_specifier = _find_uncached_time_of_day_specifier(_timestamp_format);
 
     // We first look for some special format modifiers and replace them
-    _replace_unescaped_modifier(_timestamp_format, "%r", "%I:%M:%S %p");
     _replace_unescaped_modifier(_timestamp_format, "%R", "%H:%M");
     _replace_unescaped_modifier(_timestamp_format, "%T", "%H:%M:%S");
 
@@ -260,7 +264,7 @@ public:
    * static text and print a stale time until the next recalculation.
    * @return the first such specifier, or empty if the format can be cached
    */
-  QUILL_NODISCARD static std::string _find_uncached_time_of_day_specifier(std::string const& timestamp_format)
+  QUILL_NODISCARD QUILL_ATTRIBUTE_COLD static std::string _find_uncached_time_of_day_specifier(std::string const& timestamp_format)
   {
     constexpr std::string_view time_of_day_conversions{"HIklMSsTRrXc+"};
     constexpr std::string_view strftime_flags{"-_0^#"};
@@ -306,7 +310,9 @@ public:
       }
 
       char const conversion = timestamp_format[pos];
-      bool const embeds_time_of_day = (conversion == 'X') || (conversion == 'c') || (conversion == '+');
+      // %r is among them: only in the C locale it is %I:%M:%S %p
+      bool const embeds_time_of_day =
+        (conversion == 'X') || (conversion == 'c') || (conversion == '+') || (conversion == 'r');
 
       if (embeds_time_of_day ||
           (has_modifier && (time_of_day_conversions.find(conversion) != std::string_view::npos)))
@@ -395,7 +401,7 @@ protected:
   }
 
   /***/
-  void _populate_pre_formatted_string_and_cached_indexes(time_t timestamp)
+  QUILL_ATTRIBUTE_COLD QUILL_NOINLINE void _populate_pre_formatted_string_and_cached_indexes(time_t timestamp)
   {
     _cached_timestamp = timestamp;
 
@@ -470,7 +476,7 @@ protected:
   }
 
   /***/
-  std::pair<std::string, std::string> static _split_timestamp_format_once(std::string& timestamp_format)
+  QUILL_ATTRIBUTE_COLD static std::pair<std::string, std::string> _split_timestamp_format_once(std::string& timestamp_format)
   {
     // don't make this static as it breaks on windows with atexit when backend worker stops
     std::array<std::string, 7> const modifiers{"%H", "%M", "%S", "%I", "%k", "%l", "%s"};
@@ -569,31 +575,16 @@ protected:
     return next_quarter_hour_ts;
   }
 
-  /***/
+  /**
+   * In UTC noon and midnight are the multiples of 12 hours since epoch
+   * @return the greatest time_t in the last half day that it can hold, which has no next one
+   */
   QUILL_NODISCARD static time_t _next_noon_or_midnight_timestamp(time_t timestamp) noexcept
   {
-    // Get the current date and time now as time_info
-    tm time_info;
-    gmtime_rs(&timestamp, &time_info);
-
-    if (time_info.tm_hour < 12)
-    {
-      // we are before noon, so calculate noon
-      time_info.tm_hour = 11;
-      time_info.tm_min = 59;
-      time_info.tm_sec = 59; // we add 1 second later
-    }
-    else
-    {
-      // we are after noon so we calculate midnight
-      time_info.tm_hour = 23;
-      time_info.tm_min = 59;
-      time_info.tm_sec = 59; // we add 1 second later
-    }
-
-    // Seconds since epoch of the next noon or midnight. A system_clock time_point would overflow
-    // here for timestamps after the year 2262
-    return detail::timegm(&time_info) + 1;
+    constexpr time_t half_day{12 * 60 * 60};
+    constexpr time_t max_timestamp{(std::numeric_limits<time_t>::max)()};
+    return ((timestamp / half_day) < (max_timestamp / half_day)) ? ((timestamp / half_day) + 1) * half_day
+                                                                 : max_timestamp;
   }
 
   /***/
