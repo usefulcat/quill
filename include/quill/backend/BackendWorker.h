@@ -1716,14 +1716,16 @@ private:
     }
 
     // Get the lowest timestamp. Only the threads with cached events are compared, so that the
-    // cost of an event does not grow with the number of the threads that are not logging
+    // cost of an event does not grow with the number of the threads that are not logging. A thread
+    // is listed only while its transit buffer is not empty: it is added after a read caches events
+    // and removed when its last event is popped below
     size_t lowest_timestamp_index{0};
-    uint64_t min_ts{_thread_contexts_with_cached_transit_events[0]->_transit_event_buffer->front()->timestamp};
+    uint64_t min_ts{_thread_contexts_with_cached_transit_events[0]->_transit_event_buffer->front_nonempty().timestamp};
 
     for (size_t i = 1; i < _thread_contexts_with_cached_transit_events.size(); ++i)
     {
       uint64_t const timestamp =
-        _thread_contexts_with_cached_transit_events[i]->_transit_event_buffer->front()->timestamp;
+        _thread_contexts_with_cached_transit_events[i]->_transit_event_buffer->front_nonempty().timestamp;
 
       if (min_ts > timestamp)
       {
@@ -1738,11 +1740,7 @@ private:
     }
 
     ThreadContext* thread_context = _thread_contexts_with_cached_transit_events[lowest_timestamp_index];
-    TransitEvent* transit_event = thread_context->_transit_event_buffer->front();
-    QUILL_ASSERT(
-      transit_event,
-      "transit_event is nullptr in BackendWorker::_process_lowest_timestamp_transit_event() for a "
-      "thread context of _thread_contexts_with_cached_transit_events");
+    TransitEvent* transit_event = &thread_context->_transit_event_buffer->front_nonempty();
 
     // The event that follows is usually processed next. Its named arguments, its MDC and the
     // metadata of a macro-free record are in allocations of their own, anywhere in memory, and

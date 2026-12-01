@@ -10,6 +10,7 @@
 #include "quill/backend/TransitEvent.h"
 #include "quill/bundled/fmt/format.h" // for assert_fail
 #include "quill/core/Attributes.h"
+#include "quill/core/Common.h"
 #include "quill/core/MathUtilities.h"
 
 #ifndef QUILL_MODULE
@@ -83,6 +84,13 @@ public:
       return nullptr;
     }
     return &_storage[_reader_pos & _mask];
+  }
+
+  /** @return front() of a buffer that is known not to be empty, without checking at runtime */
+  QUILL_NODISCARD QUILL_ATTRIBUTE_HOT TransitEvent& front_nonempty() noexcept
+  {
+    QUILL_ASSERT(!empty(), "front_nonempty() called on an empty TransitEventBuffer");
+    return _storage[_reader_pos & _mask];
   }
 
   /** @return the event that follows front(), or nullptr when there is none */
